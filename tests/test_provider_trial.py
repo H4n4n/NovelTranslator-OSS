@@ -129,3 +129,30 @@ def test_requests_at_once_never_exceed_the_providers_limit(tmp_path, monkeypatch
     provider_trial.run_trial(novel, limited, Counting(), first=1, last=2, cap=1.0, run_name="t", parallel=50,
                              log=lambda *_: None, sleep=lambda *_: None)
     assert max(seen) == 1
+
+
+def test_requests_name_the_engine_and_a_resumed_run_keeps_its_session_id(tmp_path):
+    from dataclasses import replace
+    run_dir = tmp_path / "run"
+    first = provider_trial.trial_session_id(run_dir)
+    assert provider_trial.trial_session_id(run_dir) == first
+    assert provider_trial.trial_session_id(tmp_path / "other") != first
+    provider = provider_trial.TRIAL_PROVIDERS["refuseless"]
+    headers = provider_trial.request_headers(provider, first)
+    assert headers == {"User-Agent": provider_trial.USER_AGENT}
+    assert provider_trial.USER_AGENT.startswith("NovelTranslator/")
+    asking = replace(provider, session_header="x-opencode-session")
+    assert provider_trial.request_headers(asking, first)["x-opencode-session"] == first
+    assert "x-opencode-session" not in provider_trial.request_headers(asking, first, session_header="")
+    assert provider_trial.request_headers(provider, first, session_header="x-session")["x-session"] == first
+
+
+def test_the_sender_puts_the_headers_on_every_request():
+    from openai._models import FinalRequestOptions
+    provider = provider_trial.TRIAL_PROVIDERS["refuseless"]
+    headers = {"User-Agent": provider_trial.USER_AGENT, "x-opencode-session": "synthetic-session"}
+    send = provider_trial.openai_sender(provider, "synthetic-key", headers)
+    client = next(c.cell_contents for c in send.__closure__ if hasattr(c.cell_contents, "_build_request"))
+    request = client._build_request(FinalRequestOptions.construct(method="post", url="/chat/completions", json_data={}))
+    assert request.headers["user-agent"] == provider_trial.USER_AGENT
+    assert request.headers["x-opencode-session"] == "synthetic-session"

@@ -47,6 +47,10 @@ production translation messages (profile, addendum, glossary) through a trial
 provider and writes them only under `output/provider_trials/<run>/chapters/`. The
 provider's API key is read from its environment variable (`REFUSELESS_API_KEY` for
 `refuseless`); spend is bounded by `--budget-usd` and `pause.flag` stops sending.
+Every request carries the User-Agent `NovelTranslator/<version> (provider-trial; batch
+translation)`. For a provider that asks apps for a session header, set the provider's
+`session_header` (or pass `--session-header x-opencode-session`): the run then sends one
+session id, kept in `output/provider_trials/<run>/session.json`, so a resumed run reuses it.
 Review the result with the normal reviewer by pointing it at that folder:
 
 ```powershell

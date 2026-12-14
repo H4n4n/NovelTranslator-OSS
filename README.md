@@ -51,6 +51,7 @@ Every request carries the User-Agent `NovelTranslator/<version> (provider-trial;
 translation)`. For a provider that asks apps for a session header, set the provider's
 `session_header` (or pass `--session-header x-opencode-session`): the run then sends one
 session id, kept in `output/provider_trials/<run>/session.json`, so a resumed run reuses it.
+Options, safety behavior and how to add a provider: [Provider trials](docs/PROVIDER_TRIALS.md).
 Review the result with the normal reviewer by pointing it at that folder:
 
 ```powershell

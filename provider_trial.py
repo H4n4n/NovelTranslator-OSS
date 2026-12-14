@@ -9,6 +9,10 @@ chapters, the glossary and the paid request journal are left alone.
 Review a trial with the normal reviewer:
 ``chapter_review.py --novel X --chapters 1-10 --english-dir output/provider_trials/<run>/chapters``.
 
+Every request says what it is: the User-Agent names NovelTranslator and its version, and a
+provider that asks apps for a session header (``session_header``, or ``--session-header``)
+gets one id per trial run, kept in ``session.json`` so a resumed run sends the same id.
+
 Safety: each chapter's result is saved as soon as it arrives and a chapter that
 already has a result is never sent again. A send whose answer was lost leaves a
 ``.sent`` marker; the chapter is skipped on later runs unless ``--resend-unanswered``
@@ -23,6 +27,7 @@ import os
 import sys
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -42,6 +47,19 @@ class TrialProvider:
     cache_hit_usd_per_million: float
     # Requests the provider accepts at once on the current plan; more get 429s.
     max_concurrent: int
+    # Name of the header carrying the run's session id, for providers that ask for one; "" sends none.
+    session_header: str = ""
+
+
+def engine_version():
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        return version("noveltranslator")
+    except PackageNotFoundError:
+        return "dev"
+
+
+USER_AGENT = f"NovelTranslator/{engine_version()} (provider-trial; batch translation)"
 
 
 TRIAL_PROVIDERS = {
@@ -142,14 +160,37 @@ class Budget:
             self.spent += actual
 
 
+def trial_run_dir(project, run_name):
+    return project.root / "output" / "provider_trials" / run_name
+
+
+def trial_session_id(run_dir):
+    """One session id per trial run, kept so that a resumed run keeps sending the same id."""
+    path = run_dir / "session.json"
+    if path.is_file():
+        return json.loads(path.read_text(encoding="utf-8"))["session_id"]
+    run_dir.mkdir(parents=True, exist_ok=True)
+    session_id = str(uuid.uuid4())
+    atomic_write_json(path, {"session_id": session_id, "created_utc": datetime.now(timezone.utc).isoformat()})
+    return session_id
+
+
+def request_headers(provider, session_id, session_header=None):
+    headers = {"User-Agent": USER_AGENT}
+    name = session_header if session_header is not None else provider.session_header
+    if name:
+        headers[name] = session_id
+    return headers
+
+
 def run_trial(project, provider, send, *, first, last, cap, run_name, reasoning_effort="low",
-              parallel=10, resend_unanswered=False, log=print, sleep=time.sleep):
+              parallel=10, resend_unanswered=False, log=print, sleep=time.sleep, headers=None):
     from translation_profile import effective_translation_instructions, load_translation_profile
     profile = load_translation_profile(project.config.profile, project.repository_root)
     system_prompt = effective_translation_instructions(profile, project.translation_addendum_file)
     glossary = json.loads(project.glossary_file.read_text(encoding="utf-8")).get("entries", {})
     chapters = {c["chapter"]: c for c in json.loads(project.chapters_file.read_text(encoding="utf-8"))}
-    run_dir = project.root / "output" / "provider_trials" / run_name
+    run_dir = trial_run_dir(project, run_name)
     out_dir = run_dir / "chapters"
     out_dir.mkdir(parents=True, exist_ok=True)
     budget = Budget(cap)
@@ -203,7 +244,7 @@ def run_trial(project, provider, send, *, first, last, cap, run_name, reasoning_
         for number, outcome in pool.map(one, range(first, last + 1)):
             results[number] = outcome
     summary = {"novel": project.config.id, "provider": provider.name, "model": provider.model, "run": run_name,
-               "chapters": f"{first}-{last}", "spent_usd": round(budget.spent, 6),
+               "chapters": f"{first}-{last}", "spent_usd": round(budget.spent, 6), "request_headers": headers or {},
                "translated": sorted(n for n, o in results.items() if o == "translated"),
                "not_translated": {n: o for n, o in results.items() if o not in ("translated", "already done")},
                "english_dir": str(out_dir)}
@@ -211,9 +252,10 @@ def run_trial(project, provider, send, *, first, last, cap, run_name, reasoning_
     return summary
 
 
-def openai_sender(provider, api_key):
+def openai_sender(provider, api_key, headers):
     from openai import OpenAI
-    client = OpenAI(api_key=api_key, base_url=provider.base_url, max_retries=0, timeout=600)
+    client = OpenAI(api_key=api_key, base_url=provider.base_url, max_retries=0, timeout=600,
+                    default_headers=headers)
 
     def send(body):
         extra = {k: v for k, v in body.items() if k == "reasoning_effort"}
@@ -238,6 +280,8 @@ def main(argv=None):
     parser.add_argument("--parallel", type=int, default=15,
                         help="requests at once (never more than the provider's max_concurrent)")
     parser.add_argument("--resend-unanswered", action="store_true")
+    parser.add_argument("--session-header", help="send the run's session id in this header "
+                        "(overrides the provider's own setting; give an empty string to send none)")
     parser.add_argument("--repo-root")
     args = parser.parse_args(argv)
     from cli_text_streams import configure_cli_text_streams
@@ -253,10 +297,12 @@ def main(argv=None):
         return 2
     project = load_novel_project(args.novel, repo_root=args.repo_root)
     first, last = parse_range(args.chapters)
-    summary = run_trial(project, provider, openai_sender(provider, key), first=first, last=last,
-                        cap=args.budget_usd, run_name=args.run or provider.name,
+    run_name = args.run or provider.name
+    headers = request_headers(provider, trial_session_id(trial_run_dir(project, run_name)), args.session_header)
+    summary = run_trial(project, provider, openai_sender(provider, key, headers), first=first, last=last,
+                        cap=args.budget_usd, run_name=run_name,
                         reasoning_effort=args.reasoning_effort, parallel=args.parallel,
-                        resend_unanswered=args.resend_unanswered)
+                        resend_unanswered=args.resend_unanswered, headers=headers)
     print(json.dumps(summary, indent=2, ensure_ascii=False).replace(key, "[redacted]"))
     return 0 if not summary["not_translated"] else 1
 

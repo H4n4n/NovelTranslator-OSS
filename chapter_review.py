@@ -691,7 +691,7 @@ def main(argv=None):
     if args.provider != "command_code":
         import os
         from openai import OpenAI
-        from provider_trial import TRIAL_PROVIDERS
+        from provider_trial import TRIAL_PROVIDERS, request_headers, trial_session_id
         trial = TRIAL_PROVIDERS.get(args.provider)
         if trial is None:
             print(f"Unknown provider {args.provider!r}; choose command_code or one of {sorted(TRIAL_PROVIDERS)}.")
@@ -700,7 +700,10 @@ def main(argv=None):
         if not key:
             print(f"Set the {trial.key_env} environment variable to the provider's API key first.")
             return 2
-        client = OpenAI(api_key=key, base_url=trial.base_url, max_retries=0, timeout=900)
+        # Same User-Agent and session header as provider_trial.py; one session id per review run.
+        review_dir = project.root / "output" / "review" / (args.run or f"{first:04d}_{last:04d}")
+        client = OpenAI(api_key=key, base_url=trial.base_url, max_retries=0, timeout=900,
+                        default_headers=request_headers(trial, trial_session_id(review_dir)))
         args.parallel = min(args.parallel, trial.max_concurrent)
         summary = review_novel(project, client, budget, first=first, last=last, run_name=args.run,
                                parallel=args.parallel, reasoning=args.reasoning, verify=not args.no_verify,

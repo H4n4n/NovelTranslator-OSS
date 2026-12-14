@@ -13,6 +13,9 @@ python chapter_review.py --novel <id> --chapters 1-10 --budget-usd 0.5 --run tri
 
 The second command reviews the trial's English with the normal [chapter review](CHAPTER_REVIEW.md),
 so its findings can be counted against a review of the committed chapters for the same range.
+Adding `--provider refuseless` to `chapter_review.py` sends the review itself to the trial
+provider instead of Command Code (same prompts, journal, budget and pause handling, priced at
+the trial provider's rates and with no peak hours), so the reviewer can be tried there too.
 
 ## What a trial reads and writes
 
@@ -40,7 +43,7 @@ so its findings can be counted against a review of the committed chapters for th
 | `--budget-usd` | required | The most this run may spend |
 | `--run` | the provider's name | Folder name under `output/provider_trials/` |
 | `--reasoning-effort` | `low` | `low`, `medium`, `high`, or `none` to send no reasoning setting |
-| `--parallel` | 10 | Chapters sent at once |
+| `--parallel` | 15 | Chapters sent at once, never more than the provider's `max_concurrent` |
 | `--resend-unanswered` | off | Send once more the chapters whose earlier answer was lost |
 | `--session-header` | the provider's setting | Header that carries the run's session id; `""` sends none |
 
@@ -79,6 +82,8 @@ Every request says what it is.
 
 `request_headers()` builds both headers, `trial_session_id()` creates or reuses the id, and
 `openai_sender()` passes them to the OpenAI client as default headers for every request.
+`chapter_review.py --provider <trial>` sends the same two headers, with one session id per
+review run kept in `output/review/<run>/session.json`.
 
 ## Adding a provider
 
@@ -91,6 +96,7 @@ Add an entry to `TRIAL_PROVIDERS` in `provider_trial.py`:
 | `model` | The model id the provider expects |
 | `key_env` | Environment variable that holds the API key |
 | `input_usd_per_million`, `output_usd_per_million`, `cache_hit_usd_per_million` | List prices, used for the budget and the recorded cost |
+| `max_concurrent` | Requests the provider accepts at once on the current plan; trials and trial reviews never send more |
 | `session_header` | Optional: header name for the session id, for providers that ask apps to send one |
 
 Only add a provider whose terms allow unattended, scripted batch translation. Plans
@@ -99,6 +105,6 @@ that: they identify the traffic honestly, they do not make it look like somethin
 
 The one provider currently listed:
 
-| `--provider` | Model | Key variable | Price per 1M tokens (input / output / cache hit) | Session header |
-|---|---|---|---|---|
-| `refuseless` | `deepseek-v4.1-flash-fast` | `REFUSELESS_API_KEY` | $0.014 / $0.09 / $0.002 | none |
+| `--provider` | Model | Key variable | Price per 1M tokens (input / output / cache hit) | At once | Session header |
+|---|---|---|---|---|---|
+| `refuseless` | `deepseek-v4.1-flash-fast` | `REFUSELESS_API_KEY` | $0.014 / $0.09 / $0.002 | 15 | none |

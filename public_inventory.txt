@@ -137,6 +137,7 @@ docs/GOAT_UNATTENDED_VALIDATION.md
 docs/OPERATIONS.md
 docs/PRODUCTION_OPERATION_POLICY.md
 docs/PRODUCTION_PROVIDER_BACKENDS.md
+docs/PROVIDER_TRIALS.md
 docs/TRANSLATION_SATURATION_RECOVERY.md
 docs/private_inputs.md
 docs/provider_capabilities/command_code_deepseek_v4_1_flash_2026_10_11.json

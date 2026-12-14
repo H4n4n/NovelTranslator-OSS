@@ -54,6 +54,10 @@ python provider_trial.py --novel <novel_id> --provider refuseless --chapters 1-1
 python chapter_review.py --novel <novel_id> --chapters 1-10 --budget-usd 0.5 --run trial_refuseless --english-dir output/provider_trials/refuseless/chapters
 ```
 
+`chapter_review.py --provider refuseless` sends the review itself to the trial provider
+instead of Command Code (same prompts, journal, budget and pause handling; priced at the
+trial provider's rates, with no peak hours), so the reviewer can be tested too.
+
 AUT-1 recovery behavior, existing automatic routes, and remaining operator-controlled
 boundaries are documented in [Autonomous recovery](docs/AUTONOMOUS_RECOVERY.md).
 

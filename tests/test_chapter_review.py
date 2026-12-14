@@ -300,3 +300,27 @@ def test_english_dir_reviews_a_trial_folder_and_leaves_committed_chapters_alone(
     assert all("[S1] 제 1 장" in r["messages"][1]["content"] or r["messages"][0]["content"] == chapter_review.VERIFY_PROMPT
                for r in client.requests)
     assert (novel.chapter_dir / "0001.md").read_bytes().decode("utf-8") == ENGLISH[1]
+
+
+def test_a_trial_provider_reviews_at_its_own_rates_and_ignores_off_peak(tmp_path):
+    from provider_trial import TRIAL_PROVIDERS
+    trial = TRIAL_PROVIDERS["refuseless"]
+
+    class TrialClient(FakeClient):
+        def create(self, **wire):
+            answer = super().create(**{k: v for k, v in wire.items() if k != "extra_body"})
+            answer.model = trial.model
+            self.requests[-1] = wire
+            return answer
+
+    client = TrialClient(findings={1: [ZHANG]})
+    peak = lambda: datetime(2026, 11, 9, 2, tzinfo=timezone.utc)  # A Monday in peak hours.
+    novel = project(tmp_path, off_peak_only=True)
+    summary = chapter_review.review_novel(novel, client, GoatBudget(20, 5.0), first=1, last=2, clock=peak,
+                                          log=lambda *_: None, trial=trial)
+    assert summary["candidates"] == 1 and not summary["not_reviewed"]
+    assert {r["model"] for r in client.requests} == {trial.model}
+    assert all(r["extra_body"]["reasoning_effort"] in ("high", "low") for r in client.requests)
+    # 900 prompt and 300 completion tokens per call at the trial's rates.
+    per_call = (900 * trial.input_usd_per_million + 300 * trial.output_usd_per_million) / 1e6
+    assert summary["cost_usd"] == pytest.approx(round(per_call * summary["calls"], 6))

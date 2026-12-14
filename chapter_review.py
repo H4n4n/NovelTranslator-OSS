@@ -254,11 +254,13 @@ class Sender:
     """One journaled, budgeted, paused-when-asked Command Code request per call."""
 
     def __init__(self, project, client, budget, journal_dir, *, reasoning, sleep=time.sleep,
-                 clock=lambda: datetime.now(timezone.utc), log=print):
+                 clock=lambda: datetime.now(timezone.utc), log=print, trial=None):
         from benchmark_longitudinal_capability_results import verified_reasoning_capability
         self.project, self.client, self.budget, self.journal_dir = project, client, budget, Path(journal_dir)
-        self.capability = verified_reasoning_capability(MODEL)
-        if self.capability is None or reasoning not in self.capability.levels:
+        # A trial provider (provider_trial.TrialProvider) replaces Command Code for this review only.
+        self.trial = trial
+        self.capability = None if trial else verified_reasoning_capability(MODEL)
+        if not trial and (self.capability is None or reasoning not in self.capability.levels):
             raise ValueError(f"reasoning {reasoning!r} is not verified for {MODEL}")
         self.reasoning, self.sleep, self.clock, self.log = reasoning, sleep, clock, log
         self.cost_usd = 0.0
@@ -268,8 +270,9 @@ class Sender:
 
     def wait_for_permission(self):
         while True:
+            # A trial provider has no peak pricing, so only pause.flag holds it.
             blocker = api_permission_blocker(self.project.pause_file.exists(),
-                                             self.project.config.off_peak_only, self.clock())
+                                             self.project.config.off_peak_only and not self.trial, self.clock())
             if blocker is None:
                 return
             with self._lock:
@@ -280,6 +283,9 @@ class Sender:
             self.sleep(WAIT_SECONDS)
 
     def ask(self, kind, chapter, messages, max_tokens, *, source_sha256, english_sha256, reasoning=None):
+        if self.trial:
+            return self._ask_trial(kind, chapter, messages, max_tokens, source_sha256=source_sha256,
+                                   english_sha256=english_sha256, reasoning=reasoning)
         from benchmark_longitudinal_provider import (build_provider_request, build_provider_request_identity,
                                                      normalize_provider_response)
         from command_code_provider_transport import account_command_code_usage, accept_command_code_response
@@ -337,6 +343,77 @@ class Sender:
                 self.calls += 1
         return {"content": accepted.content, "finish_reason": accepted.finish_reason,
                 "cost_usd": stats["cost_usd"], "replayed": result["replayed"]}
+
+
+    def _ask_trial(self, kind, chapter, messages, max_tokens, *, source_sha256, english_sha256, reasoning):
+        """The same journaled, budgeted request sent to a trial provider and priced at its rates.
+
+        The budget reserves each request's worst case at Command Code rates, which are higher,
+        so the cap still holds.
+        """
+        from production_goat_runtime import raw_response_record
+        from provider_retry_policy import DefiniteProviderFailure, send_with_retries
+        from provider_trial import usage_cost
+        trial = self.trial
+        wire = {"model": trial.model, "messages": messages, "max_completion_tokens": max_tokens,
+                "reasoning_effort": reasoning or self.reasoning}
+        digest = hashlib.sha256(json.dumps(wire, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+        identity = request_identity(operation_kind=kind, novel_id=self.project.config.id, chapter=chapter,
+                                    provider=trial.name, model=trial.model,
+                                    profile_id=self.project.config.profile, source_sha256=source_sha256,
+                                    request_payload=wire, translation_sha256=english_sha256)
+        attempt = {}
+
+        def prepare():
+            self.wait_for_permission()
+            attempt["request_started_utc"] = self.clock().astimezone(timezone.utc).isoformat()
+            return dict(attempt)
+
+        def send():
+            def send_once():
+                self.budget.begin(digest)
+                body = {k: v for k, v in wire.items() if k != "reasoning_effort"}
+                return self.client.chat.completions.create(
+                    **body, extra_body={"reasoning_effort": wire["reasoning_effort"]})
+
+            def log_retry(entry):
+                self.log(f"Chapter {chapter} {kind}: provider {entry['action']} ({entry.get('status')}); retrying.")
+            try:
+                return send_with_retries(send_once, log=log_retry, before_retry=self.wait_for_permission,
+                                         on_definite_failure=self.budget.retract)
+            except DefiniteProviderFailure as exc:
+                raise ReviewStop(str(exc)) from None
+            except BaseException as exc:
+                if getattr(exc, "definite_no_response", False) is not True:
+                    self.budget.blocked = True
+                raise
+
+        @contextmanager
+        def authorize():
+            with self.budget.authorize(wire, attempt["request_started_utc"]):
+                yield send
+
+        result = run_journaled_paid_request(
+            journal_path=paid_request_journal_path(self.journal_dir, kind, chapter), identity=identity,
+            save_json=atomic_write_json, prepare_attempt=prepare, send_once=send, authorize_send=authorize,
+            normalize_response=lambda raw, context: {"raw_response": raw_response_record(raw), **context})
+        raw = result["response"]["raw_response"]
+        if raw.get("model") != trial.model:
+            raise ReviewStop(f"{trial.name} answered with model {raw.get('model')!r}, not {trial.model!r}")
+        usage = raw.get("usage") or {}
+        if not isinstance(usage.get("prompt_tokens"), int) or not isinstance(usage.get("completion_tokens"), int):
+            raise ReviewStop(f"{trial.name} answered without token usage")
+        choice = (raw.get("choices") or [{}])[0]
+        cost = usage_cost(trial, usage)
+        stats = {"cost_usd": cost, "prompt_tokens": usage["prompt_tokens"],
+                 "completion_tokens": usage["completion_tokens"], "provider": trial.name}
+        if result["api_called"]:
+            self.budget.account(stats)
+            with self._lock:
+                self.cost_usd += cost
+                self.calls += 1
+        return {"content": (choice.get("message") or {}).get("content") or "",
+                "finish_reason": choice.get("finish_reason"), "cost_usd": cost, "replayed": result["replayed"]}
 
 
 def _reasoning_only_as_empty(raw):
@@ -478,7 +555,7 @@ def write_report(run_dir, records, candidates, refused, summary):
 
 def review_novel(project, client, budget, *, first, last, run_name=None, parallel=150, reasoning="high",
                  verify=True, sleep=time.sleep, clock=lambda: datetime.now(timezone.utc), log=print,
-                 english_dir=None):
+                 english_dir=None, trial=None):
     """Review committed chapters first..last; returns the run summary.
 
     ``english_dir`` reviews English from another folder (a provider trial) instead of
@@ -507,7 +584,8 @@ def review_novel(project, client, budget, *, first, last, run_name=None, paralle
             for number in range(first, last + 1) if (chapter_dir / f"{number:04d}.md").is_file()}
     rules = project.translation_addendum_file.read_text(encoding="utf-8") if project.translation_addendum_file.is_file() else ""
     entries = json.loads(project.glossary_file.read_text(encoding="utf-8")).get("entries", {})
-    sender = Sender(project, client, budget, journal_dir, reasoning=reasoning, sleep=sleep, clock=clock, log=log)
+    sender = Sender(project, client, budget, journal_dir, reasoning=reasoning, sleep=sleep, clock=clock, log=log,
+                    trial=trial)
     records, not_reviewed = {}, []
 
     def one(chapter):
@@ -583,6 +661,8 @@ def build_parser():
     parser.add_argument("--reasoning", choices=("low", "high"), default="high")
     parser.add_argument("--no-verify", action="store_true", help="skip the second request that checks findings")
     parser.add_argument("--run", help="name of the review folder under output/review (default: the range)")
+    parser.add_argument("--provider", default="command_code", help="command_code, or a provider_trial.py "
+                        "provider such as refuseless to test it as the reviewer (key from its environment variable)")
     parser.add_argument("--english-dir", help="review English from this folder (relative to the novel) instead of "
                                               "the committed chapters, e.g. output/provider_trials/<run>/chapters")
     parser.add_argument("--repo-root")
@@ -604,11 +684,30 @@ def main(argv=None):
     project = load_novel_project(args.novel, repo_root=args.repo_root)
     # Find and verify per chapter, each possibly sent once more at low reasoning; --budget-usd bounds the cost.
     budget = GoatBudget(4 * (last - first + 1) + 2, args.budget_usd)
-    with command_code_api_key_scope() as key:
-        client = create_command_code_client(api_key=key)
+    english_dir = (project.root / args.english_dir) if args.english_dir else None
+    if args.provider != "command_code":
+        import os
+        from openai import OpenAI
+        from provider_trial import TRIAL_PROVIDERS
+        trial = TRIAL_PROVIDERS.get(args.provider)
+        if trial is None:
+            print(f"Unknown provider {args.provider!r}; choose command_code or one of {sorted(TRIAL_PROVIDERS)}.")
+            return 2
+        key = os.environ.get(trial.key_env, "").strip()
+        if not key:
+            print(f"Set the {trial.key_env} environment variable to the provider's API key first.")
+            return 2
+        client = OpenAI(api_key=key, base_url=trial.base_url, max_retries=0, timeout=900)
         summary = review_novel(project, client, budget, first=first, last=last, run_name=args.run,
                                parallel=args.parallel, reasoning=args.reasoning, verify=not args.no_verify,
-                               english_dir=(project.root / args.english_dir) if args.english_dir else None)
+                               english_dir=english_dir, trial=trial)
+        summary["provider"] = trial.name
+    else:
+        with command_code_api_key_scope() as key:
+            client = create_command_code_client(api_key=key)
+            summary = review_novel(project, client, budget, first=first, last=last, run_name=args.run,
+                                   parallel=args.parallel, reasoning=args.reasoning, verify=not args.no_verify,
+                                   english_dir=english_dir)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0 if not summary["not_reviewed"] else 1
 

@@ -86,7 +86,8 @@ def trial_messages(project, profile, system_prompt, chapter, glossary_entries):
 
 
 def request_body(provider, messages, reasoning_effort):
-    body = {"model": provider.model, "messages": messages, "max_completion_tokens": COMPLETION_TOKENS}
+    # DeepSeek-style providers enforce max_tokens; refuseless ignores max_completion_tokens.
+    body = {"model": provider.model, "messages": messages, "max_tokens": COMPLETION_TOKENS}
     if reasoning_effort != "none":
         body["reasoning_effort"] = reasoning_effort
     return body

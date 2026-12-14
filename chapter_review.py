@@ -355,7 +355,7 @@ class Sender:
         from provider_retry_policy import DefiniteProviderFailure, send_with_retries
         from provider_trial import usage_cost
         trial = self.trial
-        wire = {"model": trial.model, "messages": messages, "max_completion_tokens": max_tokens,
+        wire = {"model": trial.model, "messages": messages, "max_tokens": max_tokens,
                 "reasoning_effort": reasoning or self.reasoning}
         digest = hashlib.sha256(json.dumps(wire, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
         identity = request_identity(operation_kind=kind, novel_id=self.project.config.id, chapter=chapter,
@@ -388,9 +388,12 @@ class Sender:
                     self.budget.blocked = True
                 raise
 
+        # The budget bounds a request by an explicit completion ceiling; the provider enforces it as max_tokens.
+        bounded = {k: v for k, v in wire.items() if k != "max_tokens"} | {"max_completion_tokens": max_tokens}
+
         @contextmanager
         def authorize():
-            with self.budget.authorize(wire, attempt["request_started_utc"]):
+            with self.budget.authorize(bounded, attempt["request_started_utc"]):
                 yield send
 
         result = run_journaled_paid_request(

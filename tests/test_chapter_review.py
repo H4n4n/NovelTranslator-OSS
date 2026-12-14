@@ -320,7 +320,7 @@ def test_a_trial_provider_reviews_at_its_own_rates_and_ignores_off_peak(tmp_path
                                           log=lambda *_: None, trial=trial)
     assert summary["candidates"] == 1 and not summary["not_reviewed"]
     assert {r["model"] for r in client.requests} == {trial.model}
-    assert all(r["extra_body"]["reasoning_effort"] in ("high", "low") for r in client.requests)
+    assert all(r["extra_body"]["reasoning_effort"] in ("high", "low") and r["max_tokens"] > 0 for r in client.requests)
     # 900 prompt and 300 completion tokens per call at the trial's rates.
     per_call = (900 * trial.input_usd_per_million + 300 * trial.output_usd_per_million) / 1e6
     assert summary["cost_usd"] == pytest.approx(round(per_call * summary["calls"], 6))

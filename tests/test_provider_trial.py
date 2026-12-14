@@ -60,7 +60,7 @@ def test_trial_uses_the_production_messages_and_writes_only_its_own_folder(tmp_p
     assert summary["translated"] == [1, 2] and summary["not_translated"] == {}
     body = next(b for b in send.bodies if "백운검" in b["messages"][1]["content"])
     assert body["model"] == "deepseek-v4.1-flash-fast" and body["reasoning_effort"] == "low"
-    assert body["max_completion_tokens"] == provider_trial.COMPLETION_TOKENS
+    assert body["max_tokens"] == provider_trial.COMPLETION_TOKENS and "max_completion_tokens" not in body
     assert "White Cloud Sword" in body["messages"][1]["content"] and "Keep the source's paragraphs." in body["messages"][0]["content"]
     # 1M input at $0.014 plus 1M output at $0.09, twice.
     assert summary["spent_usd"] == pytest.approx(2 * 0.104)

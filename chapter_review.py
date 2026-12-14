@@ -477,12 +477,25 @@ def write_report(run_dir, records, candidates, refused, summary):
 
 
 def review_novel(project, client, budget, *, first, last, run_name=None, parallel=150, reasoning="high",
-                 verify=True, sleep=time.sleep, clock=lambda: datetime.now(timezone.utc), log=print):
-    """Review committed chapters first..last; returns the run summary."""
-    progress = json.loads(project.progress_file.read_text(encoding="utf-8"))
-    last = min(last, progress["last_completed"])
+                 verify=True, sleep=time.sleep, clock=lambda: datetime.now(timezone.utc), log=print,
+                 english_dir=None):
+    """Review committed chapters first..last; returns the run summary.
+
+    ``english_dir`` reviews English from another folder (a provider trial) instead of
+    the committed chapters; only the chapters found there are reviewed.
+    """
+    chapter_dir = Path(english_dir) if english_dir else project.chapter_dir
+    if english_dir:
+        present = [n for n in range(first, last + 1) if (chapter_dir / f"{n:04d}.md").is_file()]
+        if not present:
+            raise ValueError(f"no English chapters {first}-{last} in {chapter_dir}")
+        last_available = max(present)
+    else:
+        progress = json.loads(project.progress_file.read_text(encoding="utf-8"))
+        last_available = progress["last_completed"]
+    last = min(last, last_available)
     if last < first:
-        raise ValueError(f"no committed chapters in that range (last committed: {progress['last_completed']})")
+        raise ValueError(f"no committed chapters in that range (last committed: {last_available})")
     run_dir = project.root / "output" / "review" / (run_name or f"{first:04d}_{last:04d}")
     journal_dir = run_dir / "journal"
     (run_dir / "chapters").mkdir(parents=True, exist_ok=True)
@@ -490,8 +503,8 @@ def review_novel(project, client, budget, *, first, last, run_name=None, paralle
     if released["released"]:
         log(f"Sending once more {len(released['released'])} request(s) that got no recorded answer.")
     sources = {item["chapter"]: item["text"] for item in json.loads(project.chapters_file.read_text(encoding="utf-8"))}
-    raws = {number: (project.chapter_dir / f"{number:04d}.md").read_bytes().decode("utf-8")
-            for number in range(1, progress["last_completed"] + 1) if (project.chapter_dir / f"{number:04d}.md").is_file()}
+    raws = {number: (chapter_dir / f"{number:04d}.md").read_bytes().decode("utf-8")
+            for number in range(first, last + 1) if (chapter_dir / f"{number:04d}.md").is_file()}
     rules = project.translation_addendum_file.read_text(encoding="utf-8") if project.translation_addendum_file.is_file() else ""
     entries = json.loads(project.glossary_file.read_text(encoding="utf-8")).get("entries", {})
     sender = Sender(project, client, budget, journal_dir, reasoning=reasoning, sleep=sleep, clock=clock, log=log)
@@ -521,7 +534,7 @@ def review_novel(project, client, budget, *, first, last, run_name=None, paralle
             f"({record['status']}, ${record['cost_usd']:.4f})")
         return chapter, record, None
 
-    waiting = list(range(first, last + 1))
+    waiting = [n for n in range(first, last + 1) if n in raws]
     while waiting:
         # Requests in flight reserve their worst-case cost; a chapter refused only because those
         # reservations filled the cap goes again once they settle, until a round makes no progress.
@@ -570,6 +583,8 @@ def build_parser():
     parser.add_argument("--reasoning", choices=("low", "high"), default="high")
     parser.add_argument("--no-verify", action="store_true", help="skip the second request that checks findings")
     parser.add_argument("--run", help="name of the review folder under output/review (default: the range)")
+    parser.add_argument("--english-dir", help="review English from this folder (relative to the novel) instead of "
+                                              "the committed chapters, e.g. output/provider_trials/<run>/chapters")
     parser.add_argument("--repo-root")
     return parser
 
@@ -592,7 +607,8 @@ def main(argv=None):
     with command_code_api_key_scope() as key:
         client = create_command_code_client(api_key=key)
         summary = review_novel(project, client, budget, first=first, last=last, run_name=args.run,
-                               parallel=args.parallel, reasoning=args.reasoning, verify=not args.no_verify)
+                               parallel=args.parallel, reasoning=args.reasoning, verify=not args.no_verify,
+                               english_dir=(project.root / args.english_dir) if args.english_dir else None)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0 if not summary["not_reviewed"] else 1
 

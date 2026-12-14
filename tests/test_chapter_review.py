@@ -287,3 +287,16 @@ def test_a_finding_on_the_heading_line_is_dropped_and_the_prompt_says_the_headin
     assert all(item["dropped"].startswith("on the heading line") for item in record["dropped"])
     assert summary["candidates"] == 1
     assert "chapter heading" in chapter_review.FIND_PROMPT and "Do not review or report it" in chapter_review.FIND_PROMPT
+
+
+def test_english_dir_reviews_a_trial_folder_and_leaves_committed_chapters_alone(tmp_path):
+    novel = project(tmp_path, last_completed=0)
+    trial = novel.root / "output" / "provider_trials" / "x" / "chapters"
+    trial.mkdir(parents=True)
+    (trial / "0001.md").write_bytes(ENGLISH[1].encode("utf-8"))
+    client = FakeClient(findings={1: [ZHANG]})
+    _, summary = run(tmp_path, client, novel=novel, english_dir=trial)
+    assert summary["candidates"] == 1 and not summary["not_reviewed"]
+    assert all("[S1] 제 1 장" in r["messages"][1]["content"] or r["messages"][0]["content"] == chapter_review.VERIFY_PROMPT
+               for r in client.requests)
+    assert (novel.chapter_dir / "0001.md").read_bytes().decode("utf-8") == ENGLISH[1]

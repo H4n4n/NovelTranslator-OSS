@@ -41,6 +41,19 @@ A paid, read-only review of finished chapters against their source (`chapter_rev
 which writes a report and a list of fixes for `--apply-corrections`, is documented in
 [docs/CHAPTER_REVIEW.md](docs/CHAPTER_REVIEW.md).
 
+To compare another provider's translation quality without touching a novel's
+production state, `provider_trial.py` translates chosen chapters with the exact
+production translation messages (profile, addendum, glossary) through a trial
+provider and writes them only under `output/provider_trials/<run>/chapters/`. The
+provider's API key is read from its environment variable (`REFUSELESS_API_KEY` for
+`refuseless`); spend is bounded by `--budget-usd` and `pause.flag` stops sending.
+Review the result with the normal reviewer by pointing it at that folder:
+
+```powershell
+python provider_trial.py --novel <novel_id> --provider refuseless --chapters 1-10 --budget-usd 0.2
+python chapter_review.py --novel <novel_id> --chapters 1-10 --budget-usd 0.5 --run trial_refuseless --english-dir output/provider_trials/refuseless/chapters
+```
+
 AUT-1 recovery behavior, existing automatic routes, and remaining operator-controlled
 boundaries are documented in [Autonomous recovery](docs/AUTONOMOUS_RECOVERY.md).
 

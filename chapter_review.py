@@ -701,6 +701,7 @@ def main(argv=None):
             print(f"Set the {trial.key_env} environment variable to the provider's API key first.")
             return 2
         client = OpenAI(api_key=key, base_url=trial.base_url, max_retries=0, timeout=900)
+        args.parallel = min(args.parallel, trial.max_concurrent)
         summary = review_novel(project, client, budget, first=first, last=last, run_name=args.run,
                                parallel=args.parallel, reasoning=args.reasoning, verify=not args.no_verify,
                                english_dir=english_dir, trial=trial)

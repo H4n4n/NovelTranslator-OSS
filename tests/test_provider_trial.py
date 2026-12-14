@@ -105,3 +105,27 @@ def test_definite_errors_retry_and_a_dropped_connection_is_resent_once(tmp_path)
     send = FakeSend(failures=[dropped(), dropped()])
     _, summary = run(tmp_path / "c", send, novel=project(tmp_path / "c"), parallel=1)
     assert summary["not_translated"][1].startswith("failed: APIConnectionError")
+
+
+def test_requests_at_once_never_exceed_the_providers_limit(tmp_path, monkeypatch):
+    import threading
+    seen, lock, active = [], threading.Lock(), [0]
+
+    class Counting(FakeSend):
+        def __call__(self, body):
+            with lock:
+                active[0] += 1
+                seen.append(active[0])
+            try:
+                import time
+                time.sleep(0.01)
+                return super().__call__(body)
+            finally:
+                with lock:
+                    active[0] -= 1
+    limited = provider_trial.TrialProvider(**{**provider_trial.TRIAL_PROVIDERS["refuseless"].__dict__,
+                                              "max_concurrent": 1})
+    novel = project(tmp_path)
+    provider_trial.run_trial(novel, limited, Counting(), first=1, last=2, cap=1.0, run_name="t", parallel=50,
+                             log=lambda *_: None, sleep=lambda *_: None)
+    assert max(seen) == 1

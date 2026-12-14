@@ -40,6 +40,8 @@ class TrialProvider:
     input_usd_per_million: float
     output_usd_per_million: float
     cache_hit_usd_per_million: float
+    # Requests the provider accepts at once on the current plan; more get 429s.
+    max_concurrent: int
 
 
 TRIAL_PROVIDERS = {
@@ -51,6 +53,7 @@ TRIAL_PROVIDERS = {
         input_usd_per_million=0.014,
         output_usd_per_million=0.09,
         cache_hit_usd_per_million=0.002,
+        max_concurrent=15,
     ),
 }
 COMPLETION_TOKENS = 50_000
@@ -196,7 +199,7 @@ def run_trial(project, provider, send, *, first, last, cap, run_name, reasoning_
             + (f", {len(retries)} retry/resend" if retries else ""))
         return number, "translated"
 
-    with ThreadPoolExecutor(max_workers=max(1, parallel)) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, min(parallel, provider.max_concurrent))) as pool:
         for number, outcome in pool.map(one, range(first, last + 1)):
             results[number] = outcome
     summary = {"novel": project.config.id, "provider": provider.name, "model": provider.model, "run": run_name,
@@ -232,7 +235,8 @@ def main(argv=None):
     parser.add_argument("--budget-usd", type=float, required=True)
     parser.add_argument("--run", help="folder under output/provider_trials (default: the provider name)")
     parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "none"), default="low")
-    parser.add_argument("--parallel", type=int, default=10)
+    parser.add_argument("--parallel", type=int, default=15,
+                        help="requests at once (never more than the provider's max_concurrent)")
     parser.add_argument("--resend-unanswered", action="store_true")
     parser.add_argument("--repo-root")
     args = parser.parse_args(argv)

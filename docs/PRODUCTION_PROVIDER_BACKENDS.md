@@ -22,6 +22,9 @@ The GOAT path is `command_code_provider` with model
 `deepseek/deepseek-v4.1-flash`. It never routes through `api.deepseek.com` and
 never consumes `DEEPSEEK_API_KEY`.
 
+Other providers can be compared with production through [provider trials](PROVIDER_TRIALS.md),
+which write only to their own folder and are not production backends.
+
 `production_provider_contract.py` resolves a backend fail-closed: an unknown
 provider, or a Command Code Provider request whose wire model is not the exact
 GOAT DeepSeek identity, is refused. There is **no silent fallback** to the

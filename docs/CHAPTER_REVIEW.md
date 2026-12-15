@@ -18,6 +18,7 @@ python chapter_review.py --novel <id> --chapters 11-50 --budget-usd 2
 | `--reasoning` | `high` | `low` is faster and cheaper, `high` catches more |
 | `--no-verify` | off | Skip the second request that checks the findings |
 | `--run` | the range | Folder name under `output/review/` |
+| `--english-dir` | committed chapters | Review English from this folder instead, such as a [provider trial](PROVIDER_TRIALS.md)'s `output/provider_trials/<run>/chapters` |
 
 It reads only, so it can run while a translation is going.
 

@@ -1,0 +1,131 @@
+"""Provider trials: production prompt, own output folder, no production state, bounded spend."""
+import json
+import socket
+from types import SimpleNamespace as NS
+
+import pytest
+
+import provider_trial
+
+SOURCES = {1: "1화\n\n“검을 들어라.”\n\n백운검이 빛났다.", 2: "2화\n\n그는 웃었다."}
+
+
+@pytest.fixture(autouse=True)
+def zero_network(monkeypatch):
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: pytest.fail("network forbidden"))
+
+
+def project(tmp_path):
+    from novel_project import repository_root
+    root = tmp_path / "novel"
+    (root / "data").mkdir(parents=True)
+    (root / "data" / "chapters.json").write_text(json.dumps(
+        [{"chapter": n, "text": t, "heading": f"{n}화", "unit_kind": "chapter", "local_chapter_number": n,
+          "local_chapter_start": n, "local_chapter_end": n, "volume_index": 1}
+         for n, t in SOURCES.items()], ensure_ascii=False), encoding="utf-8")
+    (root / "data" / "glossary.json").write_text(json.dumps(
+        {"entries": {"백운검": {"english": "White Cloud Sword", "category": "artifact", "status": "locked"}}},
+        ensure_ascii=False), encoding="utf-8")
+    (root / "translation_addendum.txt").write_text("Keep the source's paragraphs.", encoding="utf-8")
+    return NS(root=root, repository_root=repository_root(), chapters_file=root / "data" / "chapters.json",
+              glossary_file=root / "data" / "glossary.json", translation_addendum_file=root / "translation_addendum.txt",
+              config=NS(id="synthetic", profile="korean_modern", chapter_numbering="spine_sequential",
+                        source_language="ko", target_language="en"))
+
+
+class FakeSend:
+    def __init__(self, failures=()):
+        self.bodies, self.failures = [], list(failures)
+
+    def __call__(self, body):
+        self.bodies.append(body)
+        if self.failures:
+            raise self.failures.pop(0)
+        return {"model": "deepseek-v4.1-flash-fast", "choices": [{"finish_reason": "stop", "message": {
+            "content": "Chapter 1\n\nThe White Cloud Sword shone."}}],
+                "usage": {"prompt_tokens": 1_000_000, "completion_tokens": 1_000_000}}
+
+
+def run(tmp_path, send, novel=None, **options):
+    novel = novel or project(tmp_path)
+    options.setdefault("cap", 1.0)
+    summary = provider_trial.run_trial(novel, provider_trial.TRIAL_PROVIDERS["refuseless"], send, first=1, last=2,
+                                       run_name="t", log=lambda *_: None, sleep=lambda *_: None, **options)
+    return novel, summary
+
+
+def test_trial_uses_the_production_messages_and_writes_only_its_own_folder(tmp_path):
+    send = FakeSend()
+    novel, summary = run(tmp_path, send)
+    assert summary["translated"] == [1, 2] and summary["not_translated"] == {}
+    body = next(b for b in send.bodies if "백운검" in b["messages"][1]["content"])
+    assert body["model"] == "deepseek-v4.1-flash-fast" and body["reasoning_effort"] == "low"
+    assert body["max_tokens"] == provider_trial.COMPLETION_TOKENS and "max_completion_tokens" not in body
+    assert "White Cloud Sword" in body["messages"][1]["content"] and "Keep the source's paragraphs." in body["messages"][0]["content"]
+    # 1M input at $0.014 plus 1M output at $0.09, twice.
+    assert summary["spent_usd"] == pytest.approx(2 * 0.104)
+    out = novel.root / "output" / "provider_trials" / "t" / "chapters"
+    assert sorted(p.name for p in out.iterdir()) == ["0001.json", "0001.md", "0002.json", "0002.md"]
+    assert sorted(p.name for p in (novel.root / "data").iterdir()) == ["chapters.json", "glossary.json"]
+    assert not (novel.root / "output" / "chapters").exists()
+
+
+def test_a_rerun_sends_nothing_and_a_lost_answer_is_not_resent_without_asking(tmp_path):
+    novel, _ = run(tmp_path, FakeSend())
+    again = FakeSend()
+    run(tmp_path, again, novel=novel)
+    assert again.bodies == []
+    (novel.root / "output" / "provider_trials" / "t" / "chapters" / "0002.md").unlink()
+    (novel.root / "output" / "provider_trials" / "t" / "chapters" / "0002.json").unlink()
+    (novel.root / "output" / "provider_trials" / "t" / "chapters" / "0002.sent").write_text("x")
+    third = FakeSend()
+    _, summary = run(tmp_path, third, novel=novel)
+    assert third.bodies == [] and "resend-unanswered" in summary["not_translated"][2]
+    _, summary = run(tmp_path, third, novel=novel, resend_unanswered=True)
+    assert len(third.bodies) == 1 and summary["translated"] == [2]
+
+
+def test_budget_and_pause_stop_sending(tmp_path):
+    send = FakeSend()
+    _, summary = run(tmp_path, send, cap=0.001)
+    assert send.bodies == [] and set(summary["not_translated"].values()) == {"budget reached"}
+    novel = project(tmp_path / "b")
+    (novel.root / "pause.flag").write_text("")
+    _, summary = run(tmp_path, send, novel=novel)
+    assert send.bodies == [] and set(summary["not_translated"].values()) == {"pause.flag is set"}
+
+
+def test_definite_errors_retry_and_a_dropped_connection_is_resent_once(tmp_path):
+    busy = type("RateLimit", (Exception,), {"status_code": 429})
+    dropped = type("APIConnectionError", (Exception,), {})
+    send = FakeSend(failures=[busy(), dropped()])
+    novel, summary = run(tmp_path, send, parallel=1)
+    record = json.loads((novel.root / "output" / "provider_trials" / "t" / "chapters" / "0001.json").read_text())
+    assert [r["kind"] for r in record["retries"]] == ["retry", "resend_once"] and summary["translated"] == [1, 2]
+    send = FakeSend(failures=[dropped(), dropped()])
+    _, summary = run(tmp_path / "c", send, novel=project(tmp_path / "c"), parallel=1)
+    assert summary["not_translated"][1].startswith("failed: APIConnectionError")
+
+
+def test_requests_at_once_never_exceed_the_providers_limit(tmp_path, monkeypatch):
+    import threading
+    seen, lock, active = [], threading.Lock(), [0]
+
+    class Counting(FakeSend):
+        def __call__(self, body):
+            with lock:
+                active[0] += 1
+                seen.append(active[0])
+            try:
+                import time
+                time.sleep(0.01)
+                return super().__call__(body)
+            finally:
+                with lock:
+                    active[0] -= 1
+    limited = provider_trial.TrialProvider(**{**provider_trial.TRIAL_PROVIDERS["refuseless"].__dict__,
+                                              "max_concurrent": 1})
+    novel = project(tmp_path)
+    provider_trial.run_trial(novel, limited, Counting(), first=1, last=2, cap=1.0, run_name="t", parallel=50,
+                             log=lambda *_: None, sleep=lambda *_: None)
+    assert max(seen) == 1

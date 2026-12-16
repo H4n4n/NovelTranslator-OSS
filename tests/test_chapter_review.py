@@ -324,3 +324,30 @@ def test_a_trial_provider_reviews_at_its_own_rates_and_ignores_off_peak(tmp_path
     # 900 prompt and 300 completion tokens per call at the trial's rates.
     per_call = (900 * trial.input_usd_per_million + 300 * trial.output_usd_per_million) / 1e6
     assert summary["cost_usd"] == pytest.approx(round(per_call * summary["calls"], 6))
+
+
+def test_a_peak_priced_trial_provider_waits_for_off_peak_and_prices_its_calls_there(tmp_path):
+    from provider_trial import TRIAL_PROVIDERS
+    trial = TRIAL_PROVIDERS["opencode_go"]
+
+    class TrialClient(FakeClient):
+        def create(self, **wire):
+            answer = super().create(**{k: v for k, v in wire.items() if k != "extra_body"})
+            answer.model = trial.model
+            self.requests[-1] = wire
+            return answer
+
+    moment = {"now": datetime(2026, 11, 9, 2, tzinfo=timezone.utc)}  # Monday 02:00 UTC, peak.
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        moment["now"] = datetime(2026, 11, 9, 4, 30, tzinfo=timezone.utc)  # Off-peak after the wait.
+
+    client = TrialClient(findings={1: [ZHANG]})
+    novel = project(tmp_path, off_peak_only=True)
+    summary = chapter_review.review_novel(novel, client, GoatBudget(20, 5.0), first=1, last=2,
+                                          clock=lambda: moment["now"], sleep=sleep, log=lambda *_: None, trial=trial)
+    assert sleeps and summary["candidates"] == 1 and not summary["not_reviewed"]
+    per_call = (900 * trial.input_usd_per_million + 300 * trial.output_usd_per_million) / 1e6
+    assert summary["cost_usd"] == pytest.approx(round(per_call * summary["calls"], 6))

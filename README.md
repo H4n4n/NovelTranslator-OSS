@@ -46,7 +46,10 @@ production state, `provider_trial.py` translates chosen chapters with the exact
 production translation messages (profile, addendum, glossary) through a trial
 provider and writes them only under `output/provider_trials/<run>/chapters/`. The
 provider's API key is read from its environment variable (`REFUSELESS_API_KEY` for
-`refuseless`); spend is bounded by `--budget-usd` and `pause.flag` stops sending.
+`refuseless`, `OPENCODE_GO_API_KEY` for `opencode_go`); spend is bounded by
+`--budget-usd` and `pause.flag` stops sending. `opencode_go` is the OpenCode Go plan
+(`deepseek-v4.1-flash`, priced at DeepSeek's list rates, doubled in DeepSeek's weekday
+peak hours) and asks for a session header, so the run sends `x-opencode-session`.
 Every request carries the User-Agent `NovelTranslator/<version> (provider-trial; batch
 translation)`. For a provider that asks apps for a session header, set the provider's
 `session_header` (or pass `--session-header x-opencode-session`): the run then sends one

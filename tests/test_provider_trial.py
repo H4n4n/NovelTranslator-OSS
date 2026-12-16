@@ -1,6 +1,7 @@
 """Provider trials: production prompt, own output folder, no production state, bounded spend."""
 import json
 import socket
+from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 
 import pytest
@@ -145,6 +146,30 @@ def test_requests_name_the_engine_and_a_resumed_run_keeps_its_session_id(tmp_pat
     assert provider_trial.request_headers(asking, first)["x-opencode-session"] == first
     assert "x-opencode-session" not in provider_trial.request_headers(asking, first, session_header="")
     assert provider_trial.request_headers(provider, first, session_header="x-session")["x-session"] == first
+
+
+def test_opencode_go_is_a_trial_provider_with_a_session_header_and_peak_prices():
+    provider = provider_trial.TRIAL_PROVIDERS["opencode_go"]
+    assert provider.base_url == "https://opencode.ai/inference/go/openai/v1"
+    assert provider.model == "deepseek-v4.1-flash" and provider.key_env == "OPENCODE_GO_API_KEY"
+    assert (provider.input_usd_per_million, provider.output_usd_per_million, provider.cache_hit_usd_per_million) == (
+        0.15, 0.60, 0.003)
+    assert provider.max_concurrent == 4 and provider.peak_multiplier == 2.0
+    assert provider_trial.request_headers(provider, "synthetic-session") == {
+        "User-Agent": provider_trial.USER_AGENT, "x-opencode-session": "synthetic-session"}
+    usage = {"prompt_tokens": 1_000_000, "completion_tokens": 1_000_000,
+             "prompt_tokens_details": {"cached_tokens": 0}}
+    off_peak = 0.15 + 0.60
+    monday_peak = datetime(2026, 11, 9, 2, tzinfo=timezone.utc)      # Monday 02:00 UTC
+    monday_flat = datetime(2026, 11, 9, 5, tzinfo=timezone.utc)      # Monday between windows
+    saturday_peak_hour = datetime(2026, 11, 14, 2, tzinfo=timezone.utc)  # Saturday 02:00 UTC
+    assert provider_trial.usage_cost(provider, usage, monday_peak) == pytest.approx(2 * off_peak)
+    assert provider_trial.usage_cost(provider, usage, monday_flat) == pytest.approx(off_peak)
+    assert provider_trial.usage_cost(provider, usage, saturday_peak_hour) == pytest.approx(off_peak)
+    assert provider_trial.usage_cost(provider, usage, monday_peak.isoformat()) == pytest.approx(2 * off_peak)
+    messages = [{"role": "user", "content": "x" * 200}]
+    assert provider_trial.worst_case_cost(provider, messages, monday_peak) == pytest.approx(
+        2 * provider_trial.worst_case_cost(provider, messages, monday_flat))
 
 
 def test_the_sender_puts_the_headers_on_every_request():

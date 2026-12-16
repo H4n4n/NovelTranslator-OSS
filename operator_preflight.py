@@ -6,7 +6,10 @@ never calls a provider, and never writes project state.
 """
 
 from production_provider_runtime import selected_provider, authorization_provider
-from production_provider_contract import PROVIDER_COMMAND_CODE
+from production_provider_contract import (
+    PROVIDER_COMMAND_CODE, PROVIDER_OPENCODE_GO, BOUNDED_PROVIDERS,
+    PRICING_UNIT_COMMAND_CODE, PRICING_UNIT_OPENCODE_GO,
+)
 import argparse
 import json
 from pathlib import Path
@@ -35,6 +38,7 @@ STATUS_PRODUCTION_READY = "PRODUCTION_READY"
 STATUS_COMPLETE = "COMPLETE"
 STATUS_CONTROLLED_TRIAL_READY = "CONTROLLED_TRIAL_READY"
 STATUS_BOUNDED_GOAT_READY = "BOUNDED_GOAT_READY"
+STATUS_BOUNDED_OPENCODE_GO_READY = "BOUNDED_OPENCODE_GO_READY"
 STATUS_BOUNDED_ALLOWANCE_REQUIRED = "BOUNDED_ALLOWANCE_REQUIRED"
 STATUS_GOAT_SATURATION_RECOVERY_READY = "GOAT_SATURATION_RECOVERY_READY"
 
@@ -128,7 +132,7 @@ def _recovery_plan_args(report):
         report["requested_model_key"],
         "--max-api-calls",
         str(report["recovery_max_api_calls"]),
-        "--max-credit-equivalent-usd" if report.get("effective_provider") == PROVIDER_COMMAND_CODE else "--max-cost-usd",
+        "--max-credit-equivalent-usd" if report.get("effective_provider") in BOUNDED_PROVIDERS else "--max-cost-usd",
         str(report["recovery_max_cost_usd"]),
     ]
 
@@ -136,7 +140,7 @@ def _recovery_plan_args(report):
 def _controlled_trial_plan(report):
     return {
         "entrypoint": "controlled_trial_plan.py",
-        "args": (_recovery_plan_args(report) if report.get("effective_provider") == PROVIDER_COMMAND_CODE
+        "args": (_recovery_plan_args(report) if report.get("effective_provider") in BOUNDED_PROVIDERS
                  else _production_args(report)),
         "paid_execution_authorized": False,
         "note": (
@@ -161,14 +165,15 @@ def build_operator_preflight(
     explicit_send_ceiling = max_api_calls is not None
     max_api_calls = DEFAULT_MAX_API_CALLS if max_api_calls is None else max_api_calls
     provider = selected_provider(provider_selection)
-    if provider == PROVIDER_COMMAND_CODE:
+    if provider in BOUNDED_PROVIDERS:
+        label = "GOAT" if provider == PROVIDER_COMMAND_CODE else "OpenCode Go"
         if max_cost_usd is not None:
-            raise ValueError("GOAT operator preflight forbids direct cost units")
+            raise ValueError(f"{label} operator preflight forbids direct cost units")
         # Structural inspection needs no allowance; runnable bounded plans do.
         if max_credit_equivalent_usd is not None:
             authorization_provider(provider, model_selection, None, max_credit_equivalent_usd)
         if type(max_api_calls) is not int or max_api_calls < 1:
-            raise ValueError("GOAT physical-send ceiling must be a positive integer")
+            raise ValueError(f"{label} physical-send ceiling must be a positive integer")
         max_cost_usd = max_credit_equivalent_usd
     else:
         if max_credit_equivalent_usd is not None:
@@ -204,10 +209,13 @@ def build_operator_preflight(
             f"{type(exc).__name__}: {exc}",
         )
 
-    if provider == PROVIDER_COMMAND_CODE:
+    if provider in BOUNDED_PROVIDERS:
         report.update(max_credit_equivalent_usd=max_credit_equivalent_usd,
-            budget_unit="usd_credit_equivalent_per_1m_tokens",
-            allowance_label="credit-equivalent USD", provider_invoice_claimed=False)
+            budget_unit=(PRICING_UNIT_COMMAND_CODE if provider == PROVIDER_COMMAND_CODE
+                         else PRICING_UNIT_OPENCODE_GO),
+            allowance_label=("credit-equivalent USD" if provider == PROVIDER_COMMAND_CODE
+                             else "Go plan allowance USD"),
+            provider_invoice_claimed=False)
     report.update(requested_provider=provider,
         effective_provider=preflight.get("effective_provider", ""),
         provider_identity=preflight.get("provider_identity", {}),
@@ -379,8 +387,8 @@ def build_operator_preflight(
                 model_selection=requested_config.model,
                 **({"provider_selection": provider_selection} if provider_selection is not None else {}),
                 max_api_calls=max_api_calls,
-                max_cost_usd=None if provider == PROVIDER_COMMAND_CODE else max_cost_usd,
-                **({"max_credit_equivalent_usd": max_credit_equivalent_usd} if provider == PROVIDER_COMMAND_CODE else {}),
+                max_cost_usd=None if provider in BOUNDED_PROVIDERS else max_cost_usd,
+                **({"max_credit_equivalent_usd": max_credit_equivalent_usd} if provider in BOUNDED_PROVIDERS else {}),
             )
         except (PendingRecoveryPlanError, ValueError, OSError) as exc:
             return _blocked(
@@ -486,7 +494,7 @@ def build_operator_preflight(
             "state_fingerprint": recovery_plan["state_fingerprint"],
         }
 
-        if provider == PROVIDER_COMMAND_CODE:
+        if provider in BOUNDED_PROVIDERS:
             report["recovery"].update(max_credit_equivalent_usd=max_credit_equivalent_usd,
                 budget_unit=report["budget_unit"], provider_invoice_claimed=False)
         if report["manual_pause_active"]:
@@ -546,6 +554,27 @@ def build_operator_preflight(
     if completed == final_chapter and report["audited_through"] >= final_chapter:
         report["status"] = STATUS_COMPLETE
         report["recommended_action"] = "none"
+        return report
+
+    if provider == PROVIDER_OPENCODE_GO:
+        report["structurally_ready"] = True
+        bounded_status = (STATUS_BOUNDED_OPENCODE_GO_READY
+                          if max_credit_equivalent_usd is not None and explicit_send_ceiling
+                          else STATUS_BOUNDED_ALLOWANCE_REQUIRED)
+        if report["manual_pause_active"]:
+            report["status"] = STATUS_PAUSED
+            report["resume_route"] = bounded_status
+            report["recommended_action"] = "remove_manual_pause"
+        elif max_credit_equivalent_usd is None or not explicit_send_ceiling:
+            report["status"] = bounded_status
+            report["recommended_action"] = "supply_bounded_credit_allowance"
+            report["warnings"].append("Explicit --max-api-calls and Go plan allowance USD required before a runnable unattended plan command.")
+        else:
+            report["status"] = bounded_status
+            report["recommended_action"] = "review_bounded_opencode_go_plan"
+            report["recommended_entrypoint"] = "translate.py"
+            report["recommended_args"] = _recovery_plan_args(report) + ["--plan-goat-run"]
+            report["optional_controlled_trial_plan"] = _controlled_trial_plan(report)
         return report
 
     if provider == PROVIDER_COMMAND_CODE:
@@ -630,6 +659,12 @@ def _print_human(report):
         print("Bounded allowance: " + ("explicit credit-equivalent USD allowance required"
             if allowance is None else f"{allowance:.4f} credit-equivalent USD"))
         print(f"Physical-send ceiling: {report['recovery_max_api_calls']}")
+    elif report.get("requested_provider") == PROVIDER_OPENCODE_GO:
+        print("Provider: opencode_go; provider_invoice_claimed=false")
+        allowance = report["max_credit_equivalent_usd"]
+        print("Bounded allowance: " + ("explicit Go plan allowance USD required"
+            if allowance is None else f"{allowance:.4f} Go plan allowance USD"))
+        print(f"Physical-send ceiling: {report['recovery_max_api_calls']}")
     print(f"Novel: {report['novel_id']} — {report['title']}")
     print(f"Profile: {report['profile']}")
     print(f"Requested model: {report['requested_model']}")
@@ -675,6 +710,8 @@ def _print_human(report):
             f"{recovery['max_api_calls']} provider calls / "
             + (f"{recovery['max_credit_equivalent_usd']:.4f} credit-equivalent USD; provider_invoice_claimed=false"
                if report.get("requested_provider") == PROVIDER_COMMAND_CODE
+               else f"{recovery['max_credit_equivalent_usd']:.4f} Go plan allowance USD; provider_invoice_claimed=false"
+               if report.get("requested_provider") == PROVIDER_OPENCODE_GO
                else f"USD {recovery['max_cost_usd']:.4f}")
         )
         print(

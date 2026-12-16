@@ -9,7 +9,7 @@ and zero project writes.
 """
 
 from production_provider_runtime import selected_provider, ProductionProviderError, HistoricalGoatManualReviewRequired
-from production_provider_contract import PROVIDER_COMMAND_CODE
+from production_provider_contract import PROVIDER_COMMAND_CODE, PROVIDER_OPENCODE_GO, BOUNDED_PROVIDERS
 import argparse
 import json
 from datetime import datetime, timezone
@@ -218,9 +218,16 @@ def run_production_path_preflight(
                 from benchmark_longitudinal_g7d_accounting_policy import pricing_snapshot
                 off_peak = pricing_snapshot(prepared["provider_identity"]["wire_model"], OFF_PEAK_SAMPLE_UTC)
                 peak = pricing_snapshot(prepared["provider_identity"]["wire_model"], PEAK_SAMPLE_UTC)
-            rate_label = ("GOAT public rate card / 1M: USD credit equivalents; no invoice claim"
-                if prepared["provider_identity"]["provider"] == PROVIDER_COMMAND_CODE else
-                rewrite_legacy_rate_label("V4 Pro rates / 1M:", config))
+            elif prepared["provider_identity"]["provider"] == PROVIDER_OPENCODE_GO:
+                from opencode_go_provider import opencode_go_pricing_snapshot
+                off_peak = opencode_go_pricing_snapshot(OFF_PEAK_SAMPLE_UTC)
+                peak = opencode_go_pricing_snapshot(PEAK_SAMPLE_UTC)
+            if prepared["provider_identity"]["provider"] == PROVIDER_COMMAND_CODE:
+                rate_label = "GOAT public rate card / 1M: USD credit equivalents; no invoice claim"
+            elif prepared["provider_identity"]["provider"] == PROVIDER_OPENCODE_GO:
+                rate_label = "OpenCode Go public rate card / 1M: Go plan allowance USD; no invoice claim"
+            else:
+                rate_label = rewrite_legacy_rate_label("V4 Pro rates / 1M:", config)
 
             completed = progress.get("completed", [])
             if isinstance(completed, list):

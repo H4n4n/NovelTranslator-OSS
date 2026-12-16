@@ -12,7 +12,7 @@ with the exact approved target chapter. The legacy module's ``main()`` is never
 dispatched and no transformed copy of the production source is executed.
 """
 
-from production_provider_contract import PROVIDER_COMMAND_CODE
+from production_provider_contract import PROVIDER_COMMAND_CODE, PROVIDER_OPENCODE_GO, BOUNDED_PROVIDERS
 import argparse
 import hashlib
 import json
@@ -467,7 +467,7 @@ def _post_run_report(project, plan, config, budget, before, run_error=None):
     pending = _numeric_files(project.pending_dir, ".md") | _numeric_files(
         project.pending_dir, ".json"
     )
-    unattended = plan.get("mode") == "bounded_goat_unattended"
+    unattended = plan.get("mode") in ("bounded_goat_unattended", "bounded_opencode_go_unattended")
     target = plan["final_chapter"] if unattended else plan["target_chapter"]
     raw_completed = progress.get("completed", [])
     completed = raw_completed if isinstance(raw_completed, list) else []
@@ -503,7 +503,7 @@ def _post_run_report(project, plan, config, budget, before, run_error=None):
         for record in budget.records
     )
     return {
-        "mode": "bounded_goat_unattended" if unattended else EXECUTION_MODE,
+        "mode": plan.get("mode") if unattended else EXECUTION_MODE,
         "last_completed": progress.get("last_completed"),
         "next_chapter": progress.get("next_chapter"),
         "status": status,
@@ -611,9 +611,10 @@ def _execute_controlled_trial_under_lock(
             "error": "",
         }
 
-    if plan.get("provider") == PROVIDER_COMMAND_CODE:
-        from production_goat_execution import execute_authorized_goat
-        return execute_authorized_goat(plan, repo_root=repo_root, recovery=False)
+    if plan.get("provider") in BOUNDED_PROVIDERS:
+        from production_goat_execution import execute_authorized_bounded_provider
+        return execute_authorized_bounded_provider(plan, repo_root=repo_root, recovery=False,
+            provider=plan["provider"])
 
     project = load_novel_project(novel_id, repo_root=repo_root)
     config = resolve_translation_model(model_selection)
@@ -821,6 +822,9 @@ def _print_human(report):
     if report.get("provider") == PROVIDER_COMMAND_CODE:
         print("Provider: command_code_provider; budget/accounting: credit-equivalent USD (no invoice claim)")
         print(json.dumps(report["provider_identity"], ensure_ascii=False, sort_keys=True))
+    elif report.get("provider") == PROVIDER_OPENCODE_GO:
+        print("Provider: opencode_go; budget/accounting: Go plan allowance USD (no invoice claim)")
+        print(json.dumps(report["provider_identity"], ensure_ascii=False, sort_keys=True))
     print("=" * 70)
     print("CONTROLLED ONE-CHAPTER PRODUCTION TRIAL EXECUTOR")
     print("=" * 70)
@@ -834,6 +838,8 @@ def _print_human(report):
     print(f"API calls: {report['api_calls']}")
     if report.get("provider") == PROVIDER_COMMAND_CODE:
         print(f"Actual accounted usage: {report['actual_cost_usd']:.6f} credit-equivalent USD; provider_invoice_claimed=false")
+    elif report.get("provider") == PROVIDER_OPENCODE_GO:
+        print(f"Actual accounted usage: {report['actual_cost_usd']:.6f} Go plan allowance USD; provider_invoice_claimed=false")
     else:
         print(f"Actual accounted cost: ${report['actual_cost_usd']:.6f}")
     if report.get("paid_execution_authorized"):

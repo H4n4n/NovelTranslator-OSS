@@ -7,7 +7,7 @@ token that a later paid executor can require.
 """
 
 from production_provider_runtime import authorization_provider
-from production_provider_contract import PROVIDER_COMMAND_CODE
+from production_provider_contract import PROVIDER_COMMAND_CODE, PROVIDER_OPENCODE_GO, BOUNDED_PROVIDERS
 import argparse
 import hashlib
 import json
@@ -234,8 +234,9 @@ def build_controlled_trial_plan(
         raise ControlledTrialPlanError("unattended must be boolean")
     provider_binding, allowance = authorization_provider(provider_selection, model_selection,
         max_cost_usd, max_credit_equivalent_usd)
-    if unattended and provider_binding["provider"] != PROVIDER_COMMAND_CODE:
-        raise ControlledTrialPlanError("bounded unattended authorization is GOAT-only")
+    bounded = provider_binding["provider"] in BOUNDED_PROVIDERS
+    if unattended and not bounded:
+        raise ControlledTrialPlanError("bounded unattended authorization requires a bounded provider")
     max_cost_usd = DEFAULT_MAX_COST_USD if allowance is None else allowance
     max_api_calls, max_cost_usd = _validate_budget(
         max_api_calls,
@@ -253,9 +254,9 @@ def build_controlled_trial_plan(
         else "off_peak_only"
     )
 
-    if provider_binding["provider"] == PROVIDER_COMMAND_CODE:
+    if bounded:
         if allow_peak:
-            raise ControlledTrialPlanError("GOAT does not use direct allow_peak authorization")
+            raise ControlledTrialPlanError("bounded providers do not use direct allow_peak authorization")
         scheduler_mode = "provider_unrestricted"
     config = resolve_translation_model(model_selection)
     project = load_novel_project(novel_id, repo_root=repo_root)
@@ -358,7 +359,7 @@ def build_controlled_trial_plan(
         "provider_identity": provider_binding,
         "provider": provider_binding["provider"],
         "budget_unit": provider_binding["pricing_unit"],
-        "max_credit_equivalent_usd": (max_cost_usd if provider_binding["provider"] == PROVIDER_COMMAND_CODE else None),
+        "max_credit_equivalent_usd": (max_cost_usd if bounded else None),
         "novel_id": project.config.id,
         "target_chapter": next_chapter,
         "model": config.model,
@@ -376,6 +377,8 @@ def build_controlled_trial_plan(
         "completed": completed,
         "committed_outputs": sorted(committed),
     }
+    unattended_mode = ("bounded_goat_unattended" if provider_binding["provider"] == PROVIDER_COMMAND_CODE
+                       else "bounded_opencode_go_unattended")
     if unattended:
         from semantic_integrity_audit import _snapshot_tree
         # Include journals, all audit/QA/committed evidence and one-use receipts.
@@ -383,10 +386,10 @@ def build_controlled_trial_plan(
         if (set(chapter_map) != set(range(1, project.config.final_chapter + 1))
             or any(not isinstance(entry.get("text"), str) or not entry["text"].strip()
                    for entry in chapter_map.values())):
-            raise ControlledTrialPlanError("unattended GOAT requires complete source inventory")
+            raise ControlledTrialPlanError("unattended bounded run requires complete source inventory")
         if project.pause_file.exists():
             raise ControlledTrialPlanError("manual pause active; remove it before planning")
-        state_binding.update(mode="bounded_goat_unattended", final_chapter=project.config.final_chapter,
+        state_binding.update(mode=unattended_mode, final_chapter=project.config.final_chapter,
             project_root=str(project.root.resolve()), data_tree=_snapshot_tree(project.data_dir),
             output_tree=_snapshot_tree(project.root / "output"))
     state_fingerprint = _canonical_hash(state_binding)
@@ -394,7 +397,7 @@ def build_controlled_trial_plan(
         "provider_identity": provider_binding,
         "provider": provider_binding["provider"],
         "budget_unit": provider_binding["pricing_unit"],
-        "max_credit_equivalent_usd": (max_cost_usd if provider_binding["provider"] == PROVIDER_COMMAND_CODE else None),
+        "max_credit_equivalent_usd": (max_cost_usd if bounded else None),
         "mode": PLAN_MODE,
         "state_fingerprint": state_fingerprint,
         "novel_id": project.config.id,
@@ -408,16 +411,16 @@ def build_controlled_trial_plan(
         "max_cost_usd": round(max_cost_usd, 8),
     }
     if unattended:
-        approval_payload["mode"] = "bounded_goat_unattended"
+        approval_payload["mode"] = unattended_mode
     approval_token = _canonical_hash(approval_payload)
 
     return {
-        "mode": "bounded_goat_unattended" if unattended else PLAN_MODE,
+        "mode": unattended_mode if unattended else PLAN_MODE,
         "final_chapter": project.config.final_chapter,
         "provider_identity": provider_binding,
         "provider": provider_binding["provider"],
         "budget_unit": provider_binding["pricing_unit"],
-        "max_credit_equivalent_usd": (max_cost_usd if provider_binding["provider"] == PROVIDER_COMMAND_CODE else None),
+        "max_credit_equivalent_usd": (max_cost_usd if bounded else None),
         "status": "READY",
         "paid_execution_authorized": False,
         "api_calls": 0,
@@ -434,8 +437,8 @@ def build_controlled_trial_plan(
         "requested_model": config.model,
         "model_key": config.key,
         "model_version": config.version,
-        "thinking": (provider_binding["reasoning_effort"] if provider_binding["provider"] == PROVIDER_COMMAND_CODE else config.thinking),
-        "max_output_tokens": (provider_binding["translation_completion_tokens"] if provider_binding["provider"] == PROVIDER_COMMAND_CODE else config.max_tokens),
+        "thinking": (provider_binding["reasoning_effort"] if bounded else config.thinking),
+        "max_output_tokens": (provider_binding["translation_completion_tokens"] if bounded else config.max_tokens),
         "pricing_version": provider_binding["pricing_version"],
         "scheduler_mode": scheduler_mode,
         "allow_peak": allow_peak,
@@ -454,8 +457,12 @@ def build_controlled_trial_plan(
 
 
 def _print_human(plan):
-    if plan.get("provider") == PROVIDER_COMMAND_CODE:
+    provider = plan.get("provider")
+    if provider == PROVIDER_COMMAND_CODE:
         print("Provider: command_code_provider; budget/accounting: credit-equivalent USD (no invoice claim)")
+        print(json.dumps(plan["provider_identity"], ensure_ascii=False, sort_keys=True))
+    elif provider == PROVIDER_OPENCODE_GO:
+        print("Provider: opencode_go; budget/accounting: Go plan allowance USD (no invoice claim)")
         print(json.dumps(plan["provider_identity"], ensure_ascii=False, sort_keys=True))
     print("=" * 70)
     print("CONTROLLED ONE-CHAPTER PRODUCTION TRIAL — READ-ONLY PLAN")
@@ -478,8 +485,10 @@ def _print_human(plan):
     print(f"Pricing version: {plan['pricing_version']}")
     print(f"Scheduler mode: {plan['scheduler_mode']}")
     print(f"Future trial API-call ceiling: {plan['max_api_calls']}")
-    if plan.get("provider") == PROVIDER_COMMAND_CODE:
+    if provider == PROVIDER_COMMAND_CODE:
         print(f"Future trial allowance: {plan['max_credit_equivalent_usd']:.4f} credit-equivalent USD; provider_invoice_claimed=false")
+    elif provider == PROVIDER_OPENCODE_GO:
+        print(f"Future trial allowance: {plan['max_credit_equivalent_usd']:.4f} Go plan allowance USD; provider_invoice_claimed=false")
     else:
         print(f"Future trial cost ceiling: ${plan['max_cost_usd']:.4f}")
     print(f"State fingerprint: {plan['state_fingerprint']}")

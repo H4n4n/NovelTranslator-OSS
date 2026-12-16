@@ -185,7 +185,16 @@ def run_translation_stage(*, policy, initial_kwargs, request, prove_initial,
     started = clock()
     initial = request("chapter_translation", copy.deepcopy(initial_kwargs), "")
     response = initial["response"]
-    if response.get("provider_identity", {}).get("provider") == "command_code_provider":
+    provider = response.get("provider_identity", {}).get("provider")
+    if provider == "opencode_go":
+        # OpenCode Go has no reviewed cap-failure recovery planner yet: accept
+        # only a stop with visible content and fail closed otherwise.
+        if response.get("finish_reason") != "stop" or not isinstance(response.get("content"), str) or not response["content"].strip():
+            raise TranslationRecoveryError("OpenCode Go translation rejected without recovery")
+        return TranslationStageResult(content=response["content"], stats=response["stats"],
+            elapsed_seconds=clock() - started, finish_reason=response["finish_reason"],
+            initial=initial, failure="")
+    if provider == "command_code_provider":
         from production_goat_runtime import normalize_production_request
         from production_goat_cap_recovery import eligible_envelope, run_goat_translation_stage
         wire = normalize_production_request("translation", initial_kwargs)

@@ -197,6 +197,7 @@ novel_project.py
 novel_runner.py
 noveltranslator_core.py
 noveltranslator_observability.py
+opencode_go_provider.py
 operator_preflight.py
 pending_recovery_execute.py
 pending_recovery_plan.py
@@ -461,6 +462,7 @@ tests/test_novel_profile_advisor.py
 tests/test_novel_runner.py
 tests/test_novels_root.py
 tests/test_observability.py
+tests/test_opencode_go_provider.py
 tests/test_operator_preflight.py
 tests/test_ownership_clash_details.py
 tests/test_pending_provider_completion_gate.py

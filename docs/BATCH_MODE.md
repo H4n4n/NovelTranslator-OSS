@@ -19,7 +19,8 @@ before translation, so batch mode reads the source first.
 
 One batch covers chapters N..N+B-1 (B = `batch_mode.chapters`, default 50; it never
 crosses the novel's final chapter). Every provider request goes through the existing
-GOAT path: durable request journal, retry policy, budget, pause flag.
+bounded-provider path (`command_code_provider` GOAT or `opencode_go` OpenCode Go):
+durable request journal, retry policy, budget, pause flag.
 
 1. **Source pre-pass (parallel, source only).** One request per chapter, journal kind
    `batch_source_prepass`. It returns candidate terms (exact source key, proposed
@@ -205,10 +206,11 @@ Starting after the term audit instead is expected to bring the steady state from
 
 ## Off-peak only (`off_peak_only`, opt-in)
 
-`novel.json` `"off_peak_only": true` makes a Command Code run wait locally, with zero
-requests, during the weekday peak windows (01:00–04:00 and 06:00–10:00 UTC), when the
-rate card is twice the off-peak price. A request started off-peak is priced off-peak.
-It applies to sequential and batch runs alike.
+`novel.json` `"off_peak_only": true` makes a bounded-provider run (Command Code GOAT
+or OpenCode Go) wait locally, with zero requests, during the weekday peak windows
+(01:00–04:00 and 06:00–10:00 UTC), when the rate card is twice the off-peak price. A
+request started off-peak is priced off-peak. It applies to sequential and batch runs
+alike.
 
 ## Recovery
 
@@ -239,7 +241,9 @@ Batch translations not yet committed count toward the novel's budget.
 
 Batch helper requests send an explicit completion ceiling of 64k tokens, so each
 reserves its real bound instead of the whole context window. Translation requests
-already have one. Reasoning counts toward the ceiling: in the first rehearsal a 16k
+already have one. The same reservation and waiting rules apply to OpenCode Go, whose
+runtime uses the provider's own 1M context exposure, shared budget and plan-allowance
+accounting; a shared pool never exceeds the configured `batch_mode.max_parallel`. Reasoning counts toward the ceiling: in the first rehearsal a 16k
 pre-pass ceiling was used up by reasoning alone and returned no text. Such an answer
 is counted and treated as unusable; it does not block the run. The GOAT budget is now safe for parallel use: each in-flight
 request reserves its own bound under a lock and releases it when it is accounted, so the

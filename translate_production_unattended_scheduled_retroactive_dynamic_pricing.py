@@ -330,9 +330,12 @@ def initialize_production_runtime_state(*, activate_provider=True, provider_back
         raise RuntimeError("production runtime initialization is already in progress")
 
     from production_provider_runtime import selected_provider
-    from production_provider_contract import PROVIDER_COMMAND_CODE
-    if selected_provider(provider_backend) == PROVIDER_COMMAND_CODE and activate_provider:
+    from production_provider_contract import PROVIDER_COMMAND_CODE, PROVIDER_OPENCODE_GO
+    selected = selected_provider(provider_backend)
+    if selected == PROVIDER_COMMAND_CODE and activate_provider:
         raise RuntimeError("GOAT transport requires provider-neutral initialization and explicit activation")
+    if selected == PROVIDER_OPENCODE_GO and activate_provider:
+        raise RuntimeError("OpenCode Go transport requires provider-neutral initialization and explicit activation")
     _RUNTIME_INITIALIZING = True
     RUN_LOGGER = None
     try:
@@ -4743,6 +4746,8 @@ def process_single_chapter(chapter_number):
         f"Chapter total API cost "
         + ("(credit-equivalent; provider_invoice_claimed=false): "
            if chapter_stats.get("provider") == "command_code_provider"
+           else "(Go plan allowance; provider_invoice_claimed=false): "
+           if chapter_stats.get("provider") == "opencode_go"
            else "(current DeepSeek rates): ") +
         f"${chapter_stats['cost_usd']:.6f}"
     )

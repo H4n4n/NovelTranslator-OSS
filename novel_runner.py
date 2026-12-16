@@ -13,8 +13,12 @@ from chapter_glossary_review import CHAPTER_REVIEW_RECOVERY_KEY
 from noveltranslator_core import atomic_write_json
 from novel_project import load_novel_project
 from production_paid_request_journal import allow_another_resend, release_ambiguous_requests
-from production_provider_contract import PROVIDER_COMMAND_CODE
+from production_provider_contract import (
+    PROVIDER_COMMAND_CODE, PROVIDER_OPENCODE_GO, BOUNDED_PROVIDERS,
+)
+from production_provider_runtime import selected_provider
 from production_run_lock import production_run_lock
+from translation_model_config import resolve_translation_model
 from production_translation_request import filter_refused_marker
 from provider_retry_policy import MAX_AMBIGUOUS_RESENDS
 from review_queue import add_item as add_review_item
@@ -221,11 +225,12 @@ def _run_cleanup(novel_id, repo_root):
     run_cleanup(novel_id, repo_root=repo_root)
 
 
-def _run_pending_recovery(novel_id, repo_root, allowance):
+def _run_pending_recovery(novel_id, repo_root, allowance, *, provider_selection=None, model_selection=MODEL):
     from pending_recovery_execute import execute_pending_recovery
     from pending_recovery_plan import build_pending_recovery_plan
-    settings = dict(repo_root=repo_root, model_selection=MODEL, max_api_calls=PHYSICAL_CALL_LIMIT,
-                    provider_selection=PROVIDER_COMMAND_CODE, max_credit_equivalent_usd=allowance)
+    provider = selected_provider(provider_selection)
+    settings = dict(repo_root=repo_root, model_selection=model_selection, max_api_calls=PHYSICAL_CALL_LIMIT,
+                    provider_selection=provider, max_credit_equivalent_usd=allowance)
     plan = build_pending_recovery_plan(novel_id, **settings)
     return execute_pending_recovery(novel_id, max_cost_usd=None, expected_state_fingerprint=plan["state_fingerprint"],
         approval_token=plan["approval_token"], authorize_paid_recovery=True, **settings)
@@ -240,24 +245,28 @@ def _run_saturation_recovery(novel_id, repo_root, allowance):
         approval_token=plan["approval_token"], authorize_paid_recovery=True, **settings)
 
 
-def _run_production(project, novel_id, repo_root, allowance):
+def _run_production(project, novel_id, repo_root, allowance, *, provider_selection=None, model_selection=MODEL):
     from controlled_trial_plan import build_controlled_trial_plan
-    from production_goat_execution import execute_authorized_goat
+    from production_goat_execution import execute_authorized_bounded_provider
+    provider = selected_provider(provider_selection)
     with production_run_lock(project.root):
-        plan = build_controlled_trial_plan(novel_id, repo_root=repo_root, model_selection=MODEL,
-            provider_selection=PROVIDER_COMMAND_CODE, max_api_calls=PHYSICAL_CALL_LIMIT,
+        plan = build_controlled_trial_plan(novel_id, repo_root=repo_root, model_selection=model_selection,
+            provider_selection=provider, max_api_calls=PHYSICAL_CALL_LIMIT,
             max_credit_equivalent_usd=allowance, unattended=True)
-        return execute_authorized_goat(plan, repo_root=project.repository_root, recovery=False)
+        return execute_authorized_bounded_provider(plan, repo_root=project.repository_root, recovery=False,
+            provider=plan["provider"])
 
 
-def run_novel(novel_id, *, repo_root=None, budget_usd=None, trial_chapters=None):
+def run_novel(novel_id, *, repo_root=None, budget_usd=None, trial_chapters=None,
+              provider_selection=None, model_selection=MODEL):
     """With trial_chapters, translate only that many more, then stop so you can read them."""
     project = load_novel_project(novel_id, repo_root=repo_root)
     trial_path = project.data_dir / "trial_stop.json"
     if trial_chapters is not None:
         atomic_write_json(trial_path, {"after_chapter": _progress(project)["last_completed"] + trial_chapters})
     try:
-        result = _run_until_stopped(project, novel_id, repo_root, budget_usd)
+        result = _run_until_stopped(project, novel_id, repo_root, budget_usd,
+            provider_selection=provider_selection, model_selection=model_selection)
     finally:
         trial_path.unlink(missing_ok=True)
     progress = _progress(project)
@@ -296,9 +305,10 @@ def _trial_is_finished(project):
     return path.is_file() and _progress(project)["last_completed"] >= json.loads(path.read_text(encoding="utf-8"))["after_chapter"]
 
 
-def _run_until_stopped(project, novel_id, repo_root, budget_usd):
+def _run_until_stopped(project, novel_id, repo_root, budget_usd, *, provider_selection=None, model_selection=MODEL):
     from operator_preflight import build_operator_preflight
     from production_run_lock import ProductionRunLockedError
+    provider = selected_provider(provider_selection)
     if budget_usd is not None:
         set_budget(project, budget_usd)
     started = datetime.now(timezone.utc)
@@ -324,8 +334,8 @@ def _run_until_stopped(project, novel_id, repo_root, budget_usd):
                         **describe_stop(project, "ambiguous_request_blocked"))
         if released["refused"]:
             return dict(status=STOPPED, **describe_stop(project, "provider_refused"))
-        report = build_operator_preflight(novel_id, repo_root=repo_root, model_selection=MODEL,
-            provider_selection=PROVIDER_COMMAND_CODE, max_api_calls=PHYSICAL_CALL_LIMIT,
+        report = build_operator_preflight(novel_id, repo_root=repo_root, model_selection=model_selection,
+            provider_selection=provider, max_api_calls=PHYSICAL_CALL_LIMIT,
             max_credit_equivalent_usd=remaining)
         status = report["status"]
         if status == "COMPLETE":
@@ -337,11 +347,13 @@ def _run_until_stopped(project, novel_id, repo_root, budget_usd):
                 _run_cleanup(novel_id, repo_root)
                 continue
             if status == "RECOVERY_READY":
-                outcome = _run_pending_recovery(novel_id, repo_root, remaining)
+                outcome = _run_pending_recovery(novel_id, repo_root, remaining,
+                    provider_selection=provider, model_selection=model_selection)
             elif status == "GOAT_SATURATION_RECOVERY_READY":
                 outcome = _run_saturation_recovery(novel_id, repo_root, remaining)
-            elif status == "BOUNDED_GOAT_READY":
-                outcome = _run_production(project, novel_id, repo_root, remaining)
+            elif status in ("BOUNDED_GOAT_READY", "BOUNDED_OPENCODE_GO_READY"):
+                outcome = _run_production(project, novel_id, repo_root, remaining,
+                    provider_selection=provider, model_selection=model_selection)
             else:
                 blockers = report.get("errors") or report.get("blockers") or []
                 return dict(status=STOPPED, reason="preflight_blocked", blockers=blockers[:10],

@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 from pathlib import Path
-from production_provider_contract import PROVIDER_COMMAND_CODE
+from production_provider_contract import PROVIDER_COMMAND_CODE, PROVIDER_OPENCODE_GO, BOUNDED_PROVIDERS
 
 from chapter_library import index_chapter_library
 from novel_project import load_novel_project, repository_root
@@ -79,7 +79,7 @@ def bounded_goat_run(args):
     """Reuse the existing exact plan/execute protocol and novel writer lock."""
     from controlled_trial_plan import build_controlled_trial_plan
     from production_run_lock import production_run_lock
-    from production_goat_execution import execute_authorized_goat
+    from production_goat_execution import execute_authorized_bounded_provider
 
     if args.max_api_calls is None or args.max_credit_equivalent_usd is None:
         raise ValueError("BOUNDED_ALLOWANCE_REQUIRED: supply --max-api-calls and "
@@ -105,8 +105,10 @@ def bounded_goat_run(args):
             current = plan()
             if (current["state_fingerprint"] != args.state_fingerprint
                     or current["approval_token"] != args.approval_token):
-                raise ValueError("GOAT authorization drift or consumed allowance; regenerate --plan-goat-run")
-            result = execute_authorized_goat(current, repo_root=project.repository_root, recovery=False)
+                raise ValueError("bounded authorization drift or consumed allowance; regenerate --plan-goat-run")
+            result = execute_authorized_bounded_provider(
+                current, repo_root=project.repository_root, recovery=False,
+                provider=current["provider"])
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result["status"] in {"READY", "COMMITTED", "ALLOWANCE_EXHAUSTED"} else 2
 
@@ -148,14 +150,21 @@ def main(argv=None):
         return 0
     if args.start:
         from novel_runner import STOPPED, run_novel
-        result = run_novel(args.novel, repo_root=args.repo_root, budget_usd=args.budget_usd, trial_chapters=args.trial)
+        backend = provider_identity(args.provider, args.model)
+        if backend["provider"] not in BOUNDED_PROVIDERS:
+            raise ValueError("--start supports bounded providers (command_code_provider or opencode_go)")
+        model_config = resolve_translation_model(args.model)
+        result = run_novel(args.novel, repo_root=args.repo_root, budget_usd=args.budget_usd,
+                           trial_chapters=args.trial, provider_selection=backend["provider"],
+                           model_selection=model_config.key)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 2 if result["status"] == STOPPED else 0
     backend = provider_identity(args.provider, args.model)
-    if backend["provider"] == PROVIDER_COMMAND_CODE:
+    if backend["provider"] in BOUNDED_PROVIDERS:
         return bounded_goat_run(args)
     if args.plan_goat_run or args.authorize_goat_run or args.max_api_calls is not None or args.max_credit_equivalent_usd is not None:
-        raise ValueError("GOAT allowance flags require --provider command_code_provider --model v41-flash")
+        raise ValueError("GOAT allowance flags require --provider command_code_provider --model v41-flash "
+                         "(or --provider opencode_go --model v41-flash)")
     if args.model is None and not os.environ.get(TRANSLATION_MODEL_ENV):
         raise ValueError("direct DeepSeek requires explicit --model pro (or v41-flash)")
     model_config = resolve_translation_model(args.model)

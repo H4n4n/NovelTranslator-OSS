@@ -17,17 +17,24 @@ agent** and the **translation inference transport**.
 | --- | --- | --- | --- | --- |
 | `direct_deepseek` | `http<LOCAL_PATH>` | `DEEPSEEK_API_KEY` (`.env`) | `deepseek-flash` | `deepseek_usd_peak_offpeak` |
 | `command_code_provider` | `http<LOCAL_PATH>` | DPAPI secret (see below) | `deepseek/deepseek-v4.1-flash` | `command_code_credit_equivalent` |
+| `opencode_go` | `https://opencode.ai/inference/go/openai/v1` | `OPENCODE_GO_API_KEY` (environment or `.env`) | `deepseek-v4.1-flash` | `opencode_go_plan_allowance` |
 
 The GOAT path is `command_code_provider` with model
 `deepseek/deepseek-v4.1-flash`. It never routes through `api.deepseek.com` and
-never consumes `DEEPSEEK_API_KEY`.
+never consumes `DEEPSEEK_API_KEY`. The OpenCode Go path is `opencode_go` with
+logical model `v41-flash` (`deepseek-flash`) and wire model
+`deepseek-v4.1-flash`; it uses the Go plan allowance at the same published
+DeepSeek V4.1 Flash prices (doubled in the weekday peak windows), sends the
+engine's own `User-Agent` and a stable per-chapter `x-opencode-session`, and
+never falls back to another provider. Its transport, policy and accounting live
+in `opencode_go_provider.py`.
 
 Other providers can be compared with production through [provider trials](PROVIDER_TRIALS.md),
 which write only to their own folder and are not production backends.
 
 `production_provider_contract.py` resolves a backend fail-closed: an unknown
-provider, or a Command Code Provider request whose wire model is not the exact
-GOAT DeepSeek identity, is refused. There is **no silent fallback** to the
+provider, or a bounded-provider request whose wire model is not the exact
+provider identity, is refused. There is **no silent fallback** to the
 direct DeepSeek endpoint.
 
 ## Reasoning and budget policy (GOAT)
@@ -262,6 +269,28 @@ from later chapters. Those historical files remain frozen. The future GOAT 5+5
 burn-in and later chronological multi-model experiment must explicitly bind their
 chosen baseline class and initial glossary/continuity knowledge; this PR does not
 redesign either benchmark.
+
+## OpenCode Go production notes
+
+Select OpenCode Go with `--provider opencode_go --model v41-flash`. Its bounded
+plan/authorize route reuses the same `--plan-goat-run` / `--authorize-goat-run`
+protocol, one-use receipts under `data/opencode_go_run_authorizations/`, and a
+`GoatBudget` whose provider is `opencode_go`; `--start --provider opencode_go
+--model v41-flash --budget-usd <amount>` runs the same lifecycle through the
+operator preflight. Source-first batch mode (`novel.json` `batch_mode`,
+including `overlap`) runs on OpenCode Go through the same batch runner and
+shared budget; helper requests use `batch_source_prepass`,
+`batch_glossary_decision` and `batch_term_audit` with explicit 64K ceilings.
+Existing-pending recovery plans and executes through the bounded provider
+executor. GOAT-specific cap/saturation/glossary-review/state migration recovery
+planners and the read-only B1 batch planner remain GOAT-only; OpenCode Go
+rejects those special cases fail-closed rather than routing them to GOAT logic.
+Pricing/accounting metadata is `opencode_go_plan_allowance` /
+`usd_go_allowance_per_1m_tokens` / `opencode-go-deepseek-v4.1-flash-2026-12-15-v1`
+with `provider_invoice_claimed=false`. The API key is read only during the
+activation scope and is never printed, persisted or placed in journals; live
+smoke testing must still confirm response model identity and cached-token
+fields against the real Go endpoint.
 
 The selected GOAT primary translation is **DeepSeek V4.1 Flash / low / 50K**,
 with SDK `max_retries=0`, no fallback, and no automatic High reasoning escalation.

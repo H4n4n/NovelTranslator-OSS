@@ -199,8 +199,13 @@ def _recorded(path):
 def _bound(module, logical, kwargs):
     """Worst-case cost the budget will reserve for this request while it is in flight."""
     from production_goat_runtime import normalize_production_request
+    from production_provider_contract import PROVIDER_COMMAND_CODE
     runtime = module._production_goat_runtime
-    wire = normalize_production_request(logical, kwargs)
+    provider = runtime.get("provider", PROVIDER_COMMAND_CODE)
+    if provider == PROVIDER_COMMAND_CODE:
+        wire = normalize_production_request(logical, kwargs)
+    else:
+        wire = normalize_production_request(logical, kwargs, provider=provider)
     started = runtime["clock"]().astimezone(timezone.utc).isoformat()
     return runtime["budget"].request_bound(wire, started)["credit_equivalent_upper"]
 
@@ -372,7 +377,7 @@ def prepare_batch_if_due(module, chapter_number):
             _account_deferred(module, batch)
         if batch.manifest["status"] == PREPARING:
             if getattr(module, "_production_goat_runtime", None) is None:
-                raise RuntimeError("an unfinished translation batch needs the Command Code provider to finish")
+                raise RuntimeError("an unfinished translation batch needs the bounded provider runtime to finish")
             _prepare(module, batch)
     else:
         if config is None or not config.enabled or getattr(module, "_production_goat_runtime", None) is None:
@@ -479,7 +484,7 @@ def finish_preparation_ahead(module):
 def _settle_terms_only(module, chapter_number, config):
     """Pre-pass and consolidation only, resumable; a restart sends nothing more."""
     if getattr(module, "_production_goat_runtime", None) is None:
-        raise RuntimeError("a terms-only batch rehearsal needs the Command Code provider")
+        raise RuntimeError("a terms-only batch rehearsal needs the bounded provider runtime")
     batch = Batch(module.GLOSSARY_FILE.parent, chapter_number)
     if batch.manifest is None and not _start_batch(module, batch, config):
         return

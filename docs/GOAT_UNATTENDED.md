@@ -97,6 +97,27 @@ creating a new plan. Process interruption retains existing journal/pending
 semantics. GOAT invocations without allowance, fingerprint/token and
 `--authorize-goat-run` cannot activate credentials or transport.
 
+## OpenCode Go alternative
+
+The same bounded protocol runs through OpenCode Go (`deepseek-v4.1-flash` at
+`https://opencode.ai/inference/go/openai/v1`, key in `OPENCODE_GO_API_KEY`, no
+DPAPI). Select it explicitly; GOAT stays the default:
+
+```powershell
+python translate.py --novel $Novel --provider opencode_go --model v41-flash `
+  --max-api-calls $Calls --max-credit-equivalent-usd $Credits --plan-goat-run
+# review the plan, then use the same flags with --state-fingerprint,
+# --approval-token and --authorize-goat-run
+python translate.py --novel $Novel --provider opencode_go --model v41-flash `
+  --start --budget-usd 10
+```
+
+OpenCode Go uses its own provider identity, `opencode_go_plan_allowance`
+accounting, stable per-chapter `x-opencode-session`, one-use receipts under
+`data/opencode_go_run_authorizations/`, and the same durable journal, pending
+recovery and batch-mode machinery. GOAT-specific special recovery planners are
+not yet generalized and fail closed on OpenCode Go.
+
 ## Explicit direct DeepSeek alternative
 
 ```powershell

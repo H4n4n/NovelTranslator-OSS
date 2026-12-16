@@ -780,7 +780,6 @@ def main(argv=None):
         with opencode_go_api_key_scope() as key:
             client = create_opencode_go_client(api_key=key)
             try:
-                args.parallel = min(args.parallel, 4)
                 budget = GoatBudget(budget_calls, args.budget_usd, provider=PROVIDER_OPENCODE_GO)
                 summary = review_novel(project, client, budget, first=first, last=last, run_name=args.run,
                                        parallel=args.parallel, reasoning=args.reasoning, verify=not args.no_verify,

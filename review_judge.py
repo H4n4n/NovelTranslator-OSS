@@ -295,7 +295,7 @@ def main(argv=None):
             client = create_opencode_go_client(api_key=key)
             try:
                 budget = GoatBudget(3 * chapters + 2, args.budget_usd, provider=PROVIDER_OPENCODE_GO)
-                summary = judge_review(project, client, budget, run=args.run, parallel=min(args.parallel, 4),
+                summary = judge_review(project, client, budget, run=args.run, parallel=args.parallel,
                                        reasoning=args.reasoning, provider=PROVIDER_OPENCODE_GO)
             finally:
                 client.close()

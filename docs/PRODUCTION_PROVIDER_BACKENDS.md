@@ -282,9 +282,16 @@ including `overlap`) runs on OpenCode Go through the same batch runner and
 shared budget; helper requests use `batch_source_prepass`,
 `batch_glossary_decision` and `batch_term_audit` with explicit 64K ceilings.
 Existing-pending recovery plans and executes through the bounded provider
-executor. GOAT-specific cap/saturation/glossary-review/state migration recovery
-planners and the read-only B1 batch planner remain GOAT-only; OpenCode Go
-rejects those special cases fail-closed rather than routing them to GOAT logic.
+executor. OpenCode Go has its own automatic 50K cap-failure recovery (one fresh
+full translation at the same controls) and glossary-review empty-reasoning
+recovery, with provider-scoped journal and pending provenance validation.
+The standalone reviewer (`chapter_review.py`), review judge (`review_judge.py`),
+glossary settler (`glossary_settle.py`) and `translate.py --repair-terms` accept
+`--provider opencode_go` through the same provider-aware journal and budget.
+GOAT-only historical/incident tools — state-policy migration, terminal-state
+recovery, uncertain-request disposition, the read-only B1 batch planner and the
+standalone GOAT audit-finalization planners — remain GOAT-only and fail closed
+on OpenCode Go rather than routing to GOAT logic.
 Pricing/accounting metadata is `opencode_go_plan_allowance` /
 `usd_go_allowance_per_1m_tokens` / `opencode-go-deepseek-v4.1-flash-2026-12-15-v1`
 with `provider_invoice_claimed=false`. The API key is read only during the

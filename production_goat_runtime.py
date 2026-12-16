@@ -440,6 +440,12 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
     identity = provider_identity(provider, module.MODEL)
     wire_policy_revision = (WIRE_POLICY_REVISION if provider == PROVIDER_COMMAND_CODE
                             else OPENCODE_GO_WIRE_POLICY_REVISION)
+    if provider == PROVIDER_COMMAND_CODE:
+        import production_goat_cap_recovery as cap_recovery
+        import production_goat_glossary_review_recovery as glossary_recovery
+    else:
+        import production_opencode_go_cap_recovery as cap_recovery
+        import production_opencode_go_glossary_review_recovery as glossary_recovery
     clock = clock or (lambda: datetime.now(timezone.utc))
 
     def normalize_request(logical, kwargs):
@@ -528,13 +534,11 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
         from production_goat_state_policy_migration import KIND as STATE_MIGRATION
         if kind == STATE_MIGRATION:
             return "state_extraction"
-        from production_goat_cap_recovery import KIND
-        if kind == KIND:
+        if kind == cap_recovery.KIND:
             return "translation"
         if kind in DIRECT_LEGACY_OPERATION_MAP:
             return DIRECT_LEGACY_OPERATION_MAP[kind]
-        from production_goat_glossary_review_recovery import KIND as REVIEW_RECOVERY
-        if kind == REVIEW_RECOVERY:
+        if kind == glossary_recovery.KIND:
             return "glossary_review"
         if kind in DOMAIN_OPERATIONS:
             return DOMAIN_OPERATIONS[kind]
@@ -577,18 +581,17 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
             source_sha256=hashlib.sha256(source.encode("utf-8")).hexdigest(),
             translation_sha256=hashlib.sha256(translation_text.encode("utf-8")).hexdigest() if translation_text else "",
             request_payload={"wire_request": wire, "provider_policy": identity})
-        from production_goat_cap_recovery import KIND, recovery_binding
-        if kind == KIND:
+        if kind == cap_recovery.KIND:
             initial_binding = journal_identity("chapter_translation", chapter, source, kwargs)
             record = load_matching_journal(paid_request_journal_path(module.PAID_REQUEST_JOURNAL_DIR,
                 "chapter_translation", chapter), initial_binding)
-            if translation_text != recovery_binding(record, wire):
-                raise GoatRuntimeError("GOAT recovery binding lacks exact initial response proof")
+            if translation_text != cap_recovery.recovery_binding(record, wire):
+                raise GoatRuntimeError(f"{label} recovery binding lacks exact initial response proof")
             result["reasoning_saturation_recovery"] = json.loads(translation_text)
             result["recovery_controls"] = {key: wire[key] for key in ("model", "reasoning_effort", "max_completion_tokens")}
             inspection = effective_inventory()
             if inspection["errors"] or inspection["uncertain"]:
-                raise GoatRuntimeError("GOAT recovery blocked by ambiguous journal state")
+                raise GoatRuntimeError(f"{label} recovery blocked by ambiguous journal state")
         result["provider_policy"] = copy.deepcopy(identity)
         result["wire_request_sha256"] = request_identity_for_wire(wire).request_sha256
         return result
@@ -599,15 +602,14 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
         wire = normalize_request(logical, kwargs)
         transport = request_identity_for_wire(wire)
         binding = journal_identity(kind, chapter, source, kwargs, translation_text=translation_text)
-        from production_goat_glossary_review_recovery import KIND as REVIEW_KIND
+        REVIEW_KIND = glossary_recovery.KIND
         if kind == REVIEW_KIND and (recovery_proof is None
                 or review_recovery_authorization.get(chapter) != recovery_proof):
             raise GoatRuntimeError("glossary recovery requires exact scoped original authorization")
         if recovery_proof is not None:
             if kind != REVIEW_KIND:
                 raise GoatRuntimeError("glossary proof cannot authorize another operation")
-            from production_goat_glossary_review_recovery import journal_identity as review_identity
-            binding = review_identity(kind=kind, novel_id=module.ACTIVE_NOVEL_CONFIG.id,
+            binding = glossary_recovery.journal_identity(kind=kind, novel_id=module.ACTIVE_NOVEL_CONFIG.id,
                 chapter=chapter, profile_id=module.ACTIVE_PROFILE.id,
                 source_sha256=hashlib.sha256(source.encode("utf-8")).hexdigest(), wire=wire,
                 proof=recovery_proof)
@@ -771,10 +773,7 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
                 diagnostic = classify_translation_response(content=accepted.content,
                     finish_reason=accepted.finish_reason, completion_tokens=stats["completion_tokens"],
                     max_completion_tokens=wire["max_completion_tokens"])
-                if diagnostic["status"] != "ok" and provider != PROVIDER_COMMAND_CODE:
-                    raise GoatResponseRejected(f"{label} translation response rejected: " + diagnostic["status"])
-                from production_goat_cap_recovery import eligible_envelope
-                if diagnostic["status"] != "ok" and not eligible_envelope(envelope, wire, kind=kind):
+                if diagnostic["status"] != "ok" and not cap_recovery.eligible_envelope(envelope, wire, kind=kind):
                     raise GoatResponseRejected(f"{label} translation response rejected: " + diagnostic["status"])
                 if diagnostic["status"] != "ok":
                     inspection = effective_inventory()
@@ -787,10 +786,7 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
                 diagnostic = classify_auxiliary_response(logical_operation=logical, content=accepted.content,
                     finish_reason=accepted.finish_reason, completion_tokens=stats["completion_tokens"],
                     reasoning_tokens=stats.get("reasoning_tokens"))
-                eligible_review = None
-                if original_review and provider == PROVIDER_COMMAND_CODE:
-                    from production_goat_glossary_review_recovery import eligible_envelope as eligible_review
-                if diagnostic["fail_closed"] and original_review and eligible_review is not None and eligible_review(envelope, wire, original=True):
+                if diagnostic["fail_closed"] and original_review and glossary_recovery.eligible_envelope(envelope, wire, original=True):
                     inspection = effective_inventory()
                     if inspection["errors"] or inspection["uncertain"]:
                         raise GoatRuntimeError(f"{label} glossary recovery blocked by ambiguous journals")
@@ -829,15 +825,13 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
             raise GoatRuntimeError(f"{label} recorded response failed acceptance/accounting; no reissue") from exc
 
     def original_glossary_review(kwargs, metadata, translation):
-        from production_goat_glossary_review_recovery import (
-            KIND, initial_kind, eligible_envelope, recovery_proof as prove_recovery,
-        )
+        review_recovery = glossary_recovery
         if not stack or stack[-1] != ("glossary_review", metadata["chapter"]):
             raise GoatRuntimeError("original glossary review requires explicit lifecycle context")
         chapter = metadata["chapter"]
         source = module.chapter_map[chapter]["text"]
         wire = normalize_request("glossary_review", kwargs)
-        kind = initial_kind(wire)
+        kind = review_recovery.initial_kind(wire)
         context_operations[kind] = "glossary_review"
         try:
             expected = journal_identity(kind, chapter, source, kwargs)
@@ -847,16 +841,14 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
                 expected["auxiliary_domain_binding"] = copy.deepcopy(domain_binding)
             path = paid_request_journal_path(module.PAID_REQUEST_JOURNAL_DIR, kind, chapter)
             if metadata.get("require_recorded_empty"):
-                from production_goat_glossary_review_recovery import prove_initial
-                prove_initial(load_matching_journal(path, expected), wire, expected)
+                review_recovery.prove_initial(load_matching_journal(path, expected), wire, expected)
             initial = journaled(kind, chapter, source, kwargs, original_review=True,
                 outer_binding=domain_binding, replay_only=scope["replay_only"] if scope else False)
             effective = initial
             proof = None
-            if eligible_envelope(initial["response"], wire, original=True):
+            if review_recovery.eligible_envelope(initial["response"], wire, original=True):
                 if budget is None:
                     raise GoatRuntimeError("glossary recovery requires an explicit GoatBudget")
-                from production_goat_glossary_review_recovery import pending_binding
                 from chapter_glossary_review import CHAPTER_REVIEW_RECOVERY_KEY
                 from auxiliary_response_reconciliation import original_review_attempt_marker
                 from pathlib import Path
@@ -871,20 +863,20 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
                     or original_review_attempt_marker(domain.get("original", {}))
                         != {"operation_id": metadata["operation_id"], "attempted": True}
                     or pending_meta.get("state_checkpoint_identity") != module.current_state_checkpoint_identity(chapter, source, translation)):
-                    raise GoatRuntimeError("GOAT original pending/checkpoint proof failed")
-                metadata = {**metadata, "checkpoint_binding": pending_binding(pending_meta)}
+                    raise GoatRuntimeError(f"{label} original pending/checkpoint proof failed")
+                metadata = {**metadata, "checkpoint_binding": review_recovery.pending_binding(pending_meta)}
                 record = load_matching_journal(path, expected)
-                proof = prove_recovery(record, wire, expected, metadata=metadata,
+                proof = review_recovery.recovery_proof(record, wire, expected, metadata=metadata,
                     translation=translation, journal_path=path)
                 review_recovery_authorization[chapter] = copy.deepcopy(proof)
                 try:
-                    effective = journaled(KIND, chapter, source, copy.deepcopy(kwargs), recovery_proof=proof)
+                    effective = journaled(review_recovery.KIND, chapter, source, copy.deepcopy(kwargs), recovery_proof=proof)
                 finally:
                     review_recovery_authorization.pop(chapter, None)
                 envelope = effective["response"]
                 if envelope["finish_reason"] != "stop" or not envelope["content"].strip():
-                    raise GoatRuntimeError("GOAT glossary recovery terminal; no further send")
-                recovery_path = paid_request_journal_path(module.PAID_REQUEST_JOURNAL_DIR, KIND, chapter)
+                    raise GoatRuntimeError(f"{label} glossary recovery terminal; no further send")
+                recovery_path = paid_request_journal_path(module.PAID_REQUEST_JOURNAL_DIR, review_recovery.KIND, chapter)
                 recovered = load_matching_journal(recovery_path, {})
                 proof = {**proof, "initial_domain_attempt_existed": True,
                     "initial_accepted_empty_accounted": True, "recovery_authorized": True,
@@ -1188,8 +1180,7 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
                 chapter = metadata["chapter"]
                 wire = normalize_request("glossary_review", kwargs)
                 if callback_kind == "original":
-                    from production_goat_glossary_review_recovery import initial_kind
-                    kind = initial_kind(wire)
+                    kind = glossary_recovery.initial_kind(wire)
                 else:
                     kind = "context_glossary_review_" + request_identity_for_wire(wire).request_sha256
                 context_operations[kind] = "glossary_review"

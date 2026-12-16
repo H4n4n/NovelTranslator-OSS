@@ -118,6 +118,9 @@ class TranslationStageResult:
     def pending_provenance(self):
         if not self.recovery_used:
             return {}
+        if self.policy_revision.startswith("opencode-go-cap-failure-recovery-"):
+            from production_opencode_go_cap_recovery import pending_provenance
+            return pending_provenance(self)
         if self.policy_revision in ("goat-reasoning-saturation-recovery-v1", "goat-cap-failure-recovery-v2"):
             from production_provider_runtime import recovery_module
             return recovery_module({"translation_recovery_policy_revision": self.policy_revision}).pending_provenance(self)
@@ -140,6 +143,9 @@ def validate_recovery_provenance(meta):
     if meta.get("goat_reasoning_saturation_recovery_used") is True:
         from production_provider_runtime import recovery_module
         return recovery_module(meta).validate_provenance(meta)
+    if meta.get("opencode_go_reasoning_saturation_recovery_used") is True:
+        from production_opencode_go_cap_recovery import validate_provenance
+        return validate_provenance(meta)
     if meta.get("translation_recovery_used") is not True:
         raise TranslationRecoveryError("invalid translation recovery provenance flag")
     if (meta.get("translation_model") != "deepseek-flash"
@@ -187,13 +193,19 @@ def run_translation_stage(*, policy, initial_kwargs, request, prove_initial,
     response = initial["response"]
     provider = response.get("provider_identity", {}).get("provider")
     if provider == "opencode_go":
-        # OpenCode Go has no reviewed cap-failure recovery planner yet: accept
-        # only a stop with visible content and fail closed otherwise.
-        if response.get("finish_reason") != "stop" or not isinstance(response.get("content"), str) or not response["content"].strip():
+        from production_goat_runtime import normalize_production_request
+        from production_opencode_go_cap_recovery import (
+            eligible_envelope, run_translation_stage as run_opencode_recovery_stage,
+        )
+        wire = normalize_production_request("translation", initial_kwargs, provider="opencode_go")
+        if eligible_envelope(response, wire):
+            return run_opencode_recovery_stage(
+                initial=initial, initial_kwargs=initial_kwargs, wire=wire,
+                request=request, prove=prove_initial, combine_stats=combine_stats,
+                elapsed=lambda: clock() - started)
+        if (response.get("finish_reason") != "stop"
+                or not isinstance(response.get("content"), str) or not response["content"].strip()):
             raise TranslationRecoveryError("OpenCode Go translation rejected without recovery")
-        return TranslationStageResult(content=response["content"], stats=response["stats"],
-            elapsed_seconds=clock() - started, finish_reason=response["finish_reason"],
-            initial=initial, failure="")
     if provider == "command_code_provider":
         from production_goat_runtime import normalize_production_request
         from production_goat_cap_recovery import eligible_envelope, run_goat_translation_stage

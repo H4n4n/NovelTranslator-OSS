@@ -227,6 +227,8 @@ production_goat_state_policy_migration.py
 production_goat_state_terminal_recovery.py
 production_historical_lineage.py
 production_lifecycle.py
+production_opencode_go_cap_recovery.py
+production_opencode_go_glossary_review_recovery.py
 production_operation_policy.py
 production_output_runtime.py
 production_paid_request_journal.py

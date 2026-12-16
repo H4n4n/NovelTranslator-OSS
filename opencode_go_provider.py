@@ -11,14 +11,12 @@ chapter; no request or header is disguised as another client.
 """
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import os
 from contextlib import contextmanager
 
-from benchmark_longitudinal_capability_results import verified_reasoning_capability
-from benchmark_longitudinal_config import CHAT_COMPLETIONS_PATH, PROVIDER_BASE_URL
+from benchmark_longitudinal_config import CHAT_COMPLETIONS_PATH
 from benchmark_longitudinal_g7d_accounting_policy import (
     DEEPSEEK_MODEL_ID,
     account_provider_usage,
@@ -52,15 +50,16 @@ OPENCODE_GO_REVIEWED_DATE = "2026-12-15"
 OPENCODE_GO_CONTEXT_TOKENS = 1_000_000
 OPENCODE_GO_OUTPUT_TOKENS = 384_000
 OPENCODE_GO_NEAR_CEILING_TOLERANCE = 64
-OPENCODE_GO_MAX_DEFINITE_RETRIES_UNUSED = 0  # Production never retries automatically at the transport layer.
 
-# The Go model metadata lists low/high/max reasoning efforts. Production only
-# authorizes the reviewed ``low`` effort and its exact request-wire payload.
+# The Go model metadata lists low/high/max reasoning efforts. Production
+# primary translation uses ``low``; the standalone reviewer uses ``low`` or
+# ``high`` (both carry the exact ``reasoning_effort`` chat-completions payload).
 OPENCODE_GO_REASONING_CAPABILITY = ModelReasoningCapability(
     model_id=OPENCODE_GO_DEEPSEEK_V41_FLASH,
     verified=True,
     bindings=(
         ReasoningLevelBinding(level="low", wire_payload=(("reasoning_effort", "low"),)),
+        ReasoningLevelBinding(level="high", wire_payload=(("reasoning_effort", "high"),)),
     ),
 )
 

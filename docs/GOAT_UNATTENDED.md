@@ -115,8 +115,12 @@ python translate.py --novel $Novel --provider opencode_go --model v41-flash `
 OpenCode Go uses its own provider identity, `opencode_go_plan_allowance`
 accounting, stable per-chapter `x-opencode-session`, one-use receipts under
 `data/opencode_go_run_authorizations/`, and the same durable journal, pending
-recovery and batch-mode machinery. GOAT-specific special recovery planners are
-not yet generalized and fail closed on OpenCode Go.
+recovery, batch-mode machinery, automatic 50K cap-failure recovery and
+glossary-review empty-reasoning recovery. The standalone reviewer, review
+judge, glossary settler and `--repair-terms` accept `--provider opencode_go`.
+GOAT-only historical/incident tools (state-policy migration, terminal-state
+recovery, uncertain-request disposition, B1 batch planner, standalone GOAT
+audit finalization) fail closed on OpenCode Go.
 
 ## Explicit direct DeepSeek alternative
 

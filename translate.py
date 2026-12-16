@@ -136,11 +136,22 @@ def main(argv=None):
         if not args.budget_usd:
             print("Give the most this repair may spend with --budget-usd.")
             return 2
-        from command_code_provider_credentials import command_code_api_key_scope
+        backend = provider_identity(args.provider, args.model)
         from term_repair import repair_novel, send_with_command_code
-        with command_code_api_key_scope() as key:
-            summary = repair_novel(load_novel_project(args.novel, repo_root=args.repo_root),
-                                   max_usd=args.budget_usd, send=send_with_command_code(key))
+        project = load_novel_project(args.novel, repo_root=args.repo_root)
+        if backend["provider"] == PROVIDER_OPENCODE_GO:
+            from opencode_go_provider import opencode_go_api_key_scope, opencode_go_session_id
+            from term_repair import send_with_opencode_go
+            session_id = opencode_go_session_id(f"{project.config.id}:term_repair", 1)
+            with opencode_go_api_key_scope() as key:
+                summary = repair_novel(project, max_usd=args.budget_usd,
+                                       send=send_with_opencode_go(key, session_id=session_id))
+        elif backend["provider"] == PROVIDER_COMMAND_CODE:
+            from command_code_provider_credentials import command_code_api_key_scope
+            with command_code_api_key_scope() as key:
+                summary = repair_novel(project, max_usd=args.budget_usd, send=send_with_command_code(key))
+        else:
+            raise ValueError("--repair-terms supports command_code_provider or opencode_go")
         print(json.dumps(summary, indent=2))
         return 0
     if args.allow_resend:

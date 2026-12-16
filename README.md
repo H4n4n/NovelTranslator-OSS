@@ -67,7 +67,11 @@ python chapter_review.py --novel <novel_id> --chapters 1-10 --budget-usd 0.5 --r
 
 `chapter_review.py --provider refuseless` sends the review itself to the trial provider
 instead of Command Code (same prompts, journal, budget and pause handling; priced at the
-trial provider's rates, with no peak hours), so the reviewer can be tested too.
+trial provider's rates, with no peak hours), so the reviewer can be tested too. The
+production reviewer (`chapter_review.py --provider opencode_go`), review judge
+(`review_judge.py --provider opencode_go`), glossary settler (`glossary_settle.py
+--provider opencode_go propose`) and `translate.py --provider opencode_go --repair-terms`
+use the same OpenCode Go provider identity, budget, journal and session header.
 
 AUT-1 recovery behavior, existing automatic routes, and remaining operator-controlled
 boundaries are documented in [Autonomous recovery](docs/AUTONOMOUS_RECOVERY.md).

@@ -116,11 +116,11 @@ def test_opencode_go_client_identity_user_agent_and_session_header():
     client.close()
 
 
-def response(*, model=None, usage=True, content="English translation.", finish="stop", completion=10):
+def response(*, model=None, usage=True, content="English translation.", finish="stop", completion=10, reasoning=None):
     return NS(id="fake-response", model=model or IDENTITY["wire_model"],
         choices=[NS(finish_reason=finish, message=NS(content=content))],
         usage=NS(prompt_tokens=20, completion_tokens=completion, total_tokens=20 + completion,
-            completion_tokens_details=None,
+            completion_tokens_details=NS(reasoning_tokens=reasoning) if reasoning is not None else None,
             prompt_tokens_details=NS(cached_tokens=3)) if usage else None)
 
 
@@ -286,11 +286,11 @@ class _KeyScope:
         return False
 
 
-def _fake_opencode_runtime(project, monkeypatch, *, limit_sends=None, interrupt=None):
-    import contextlib
+def _fake_opencode_runtime(project, monkeypatch, *, limit_sends=None, interrupt=None, empty_first_review=False):
     import opencode_go_provider as provider
     from production_run_lock import held_production_run_lock
     events, sends, operations, audits = [], [], [], []
+    empty_review = {"done": False}
     monkeypatch.setattr(provider, "opencode_go_api_key_scope", lambda: _KeyScope(events))
     original_load = launcher.load_production_module
 
@@ -330,6 +330,9 @@ def _fake_opencode_runtime(project, monkeypatch, *, limit_sends=None, interrupt=
             text = f"{person} entered the Great Hall. " * 40
             if chapter == 26:
                 text += "They reached the Long Gate."
+        elif empty_first_review and not empty_review["done"] and kind.startswith("context_glossary_review_"):
+            empty_review["done"] = True
+            return response(content="", finish="stop", completion=4000, reasoning=4000)
         else:
             assert "max_completion_tokens" not in wire and "max_tokens" not in wire
             prompt = wire["messages"][-1]["content"]
@@ -546,6 +549,203 @@ def test_opencode_go_overlapping_batch_mode_uses_provider_runtime(tmp_path, monk
         assert budget.reserved_usd == pytest.approx(0)
     finally:
         _restore_core_runtime(before)
+
+
+class _OpenCodeReply:
+    def __init__(self, content, finish="stop", model=None, prompt=900, completion=300):
+        self.id = "fake-open-code"
+        self.model = model or IDENTITY["wire_model"]
+        self.choices = [NS(finish_reason=finish, message=NS(role="assistant", content=content))]
+        self.usage = NS(prompt_tokens=prompt, completion_tokens=completion, total_tokens=prompt + completion,
+                        prompt_tokens_details=NS(cached_tokens=0),
+                        completion_tokens_details=NS(reasoning_tokens=0))
+
+    def model_dump(self):
+        return {"id": self.id, "model": self.model,
+                "choices": [{"finish_reason": self.choices[0].finish_reason,
+                             "message": {"role": "assistant", "content": self.choices[0].message.content}}],
+                "usage": {"prompt_tokens": self.usage.prompt_tokens,
+                          "completion_tokens": self.usage.completion_tokens,
+                          "total_tokens": self.usage.total_tokens,
+                          "prompt_tokens_details": {"cached_tokens": 0},
+                          "completion_tokens_details": {"reasoning_tokens": 0}}}
+
+
+class _OpenCodeClient:
+    def __init__(self, handler):
+        self.handler = handler
+        self.requests = []
+        self.headers = []
+        self.chat = NS(completions=NS(create=self.create))
+
+    def create(self, **body):
+        extra = body.pop("extra_headers", None)
+        self.headers.append(extra)
+        self.requests.append(body)
+        return self.handler(body)
+
+
+def test_opencode_go_sender_uses_production_identity_and_replays(tmp_path):
+    from chapter_review import Sender
+    from test_chapter_review import project as review_project, OFF_PEAK
+    project = review_project(tmp_path)
+    journal_dir = tmp_path / "review_journal"
+    budget = GoatBudget(10, 5.0, provider=PROVIDER)
+    client = _OpenCodeClient(lambda body: _OpenCodeReply("answer"))
+    sender = Sender(project, client, budget, journal_dir, reasoning="high", clock=OFF_PEAK,
+                    log=lambda *_: None, provider=PROVIDER, session_namespace="review")
+    answer = sender.ask("chapter_review", 1, [{"role": "user", "content": "check"}], 4000,
+                        source_sha256="a" * 64, english_sha256="b" * 64)
+    assert answer["content"] == "answer" and answer["finish_reason"] == "stop"
+    assert client.requests[0]["model"] == "deepseek-v4.1-flash"
+    assert client.requests[0]["reasoning_effort"] == "high"
+    assert client.requests[0]["max_completion_tokens"] == 4000
+    assert client.headers[0]["x-opencode-session"].startswith("ses_")
+    journal = json.loads(next(journal_dir.glob("*.json")).read_text(encoding="utf-8"))
+    assert journal["provider"] == "opencode_go"
+    assert journal["model"] == "deepseek-v4.1-flash"
+    assert budget.api_calls == 1 and budget.actual_cost_usd > 0
+    replay_client = _OpenCodeClient(lambda body: pytest.fail("replay must not send"))
+    replay_sender = Sender(project, replay_client, budget, journal_dir, reasoning="high", clock=OFF_PEAK,
+                           log=lambda *_: None, provider=PROVIDER, session_namespace="review")
+    replay = replay_sender.ask("chapter_review", 1, [{"role": "user", "content": "check"}], 4000,
+                               source_sha256="a" * 64, english_sha256="b" * 64)
+    assert replay["replayed"] is True and replay_client.requests == []
+
+
+def test_opencode_go_review_judge_and_glossary_settle_use_provider(tmp_path):
+    import review_judge
+    import glossary_settle as gs
+    from test_chapter_review import project as review_project, OFF_PEAK, FakeClient, ZHANG, run as run_review
+    from test_glossary_settle import project as settle_project, PROFILE, TERMS
+
+    # Review judging over a real review run (the reviewer itself uses a fake command-code client).
+    novel, _ = run_review(tmp_path / "judge", FakeClient(findings={1: [ZHANG]}))
+    judge_client = _OpenCodeClient(lambda body: _OpenCodeReply(
+        json.dumps({"decisions": [{"id": 1, "decision": "approve", "reason": "real error"}]})))
+    judge_budget = GoatBudget(10, 5.0, provider=PROVIDER)
+    summary = review_judge.judge_review(novel, judge_client, judge_budget, run="0001_0002", clock=OFF_PEAK,
+                                        log=lambda *_: None, provider=PROVIDER, parallel=1)
+    assert summary["approved"] == 1 and summary["calls"] == 1 and not summary["not_judged"]
+    assert judge_client.requests[0]["model"] == "deepseek-v4.1-flash"
+    assert judge_client.requests[0]["reasoning_effort"] == "high"
+    assert judge_client.headers[0]["x-opencode-session"].startswith("ses_")
+    assert json.loads(next((novel.root / "output" / "review" / "0001_0002" / "judge" / "journal").glob("*.json"))
+                         .read_text(encoding="utf-8"))["provider"] == "opencode_go"
+
+    # Glossary settling through the same provider-aware Sender.
+    project = settle_project(tmp_path / "settle")
+    profile = PROFILE
+    settler = _OpenCodeClient(lambda body: _OpenCodeReply(json.dumps({"terms": TERMS}, ensure_ascii=False)))
+    settle_budget = GoatBudget(10, 5.0, provider=PROVIDER)
+    result = gs.propose(project, settler, settle_budget, run="settle", profile=profile, min_count=2,
+                        clock=OFF_PEAK, log=lambda *_: None, provider=PROVIDER, parallel=1)
+    assert result["calls"] == 1 and result["proposed"] >= 1 and not result["failed_requests"]
+    assert settler.requests[0]["model"] == "deepseek-v4.1-flash"
+    assert settler.requests[0]["reasoning_effort"] == "high"
+    assert settler.headers[0]["x-opencode-session"].startswith("ses_")
+    assert settle_budget.actual_cost_usd > 0
+
+
+def test_opencode_go_term_repair_sender(monkeypatch):
+    import term_repair
+    import opencode_go_provider as provider
+    client = _OpenCodeClient(lambda body: _OpenCodeReply(
+        json.dumps({"fixes": [], "fine": [{"term": "x", "why": "ok"}]})))
+    monkeypatch.setattr(provider, "create_opencode_go_client", lambda **kwargs: client)
+    send = term_repair.send_with_opencode_go("fake", session_id="ses_" + "1" * 32)
+    content, finish, stats = send([{"role": "system", "content": "rules"}, {"role": "user", "content": "check"}])
+    assert json.loads(content)["fixes"] == [] and finish == "stop"
+    assert stats["rate_correct_cost_usd"] > 0
+    assert client.requests[0]["model"] == "deepseek-v4.1-flash"
+    assert client.requests[0]["reasoning_effort"] == "low"
+    assert client.headers == [{"x-opencode-session": "ses_" + "1" * 32}]
+
+
+def test_opencode_go_glossary_review_empty_reasoning_recovers_once(tmp_path, monkeypatch, capsys):
+    from test_goat_unattended import novel
+    project = novel(tmp_path, "ko", count=2)
+    events, sends, operations, audits = _fake_opencode_runtime(
+        project, monkeypatch, empty_first_review=True)
+    approved = _opencode_plan(project, capsys, calls=50, credit=10)
+    code, report = _opencode_execute(project, approved, capsys)
+    assert code == 0 and report["status"] == "COMMITTED", report.get("error")
+    progress = json.loads(project.progress_file.read_text(encoding="utf-8"))
+    assert progress["completed"] == [1, 2]
+    assert progress["provider"] == "opencode_go"
+    kinds = [kind for _, kind in operations]
+    assert kinds.count("opencode_go_glossary_review_reasoning_empty_recovery") == 1
+    review = next(kind for _, kind in operations if kind.startswith("context_glossary_review_"))
+    assert review in kinds
+    review_journal_path = next((project.data_dir / "provider_request_journal").glob(
+        "*opencode_go_glossary_review_reasoning_empty_recovery.json"))
+    review_journal = json.loads(review_journal_path.read_text(encoding="utf-8"))
+    assert review_journal["provider"] == "opencode_go"
+    assert review_journal["status"] == "response_recorded"
+    assert review_journal["response"]["stats"]["provider"] == "opencode_go"
+
+
+def test_opencode_go_cap_failure_recovers_once_and_validates_pending_prefix(engine, tmp_path):
+    from production_paid_request_journal import load_matching_journal, paid_request_journal_path
+    from production_translation_recovery import run_translation_stage, validate_recovery_provenance
+    from production_translation_recovery_prefix import load_recorded_recovery_prefix
+    project, module, sends, headers, client, budget, prepared, runtime = engine
+    calls = []
+
+    def create(**body):
+        extra = body.pop("extra_headers", None)
+        calls.append((body, extra))
+        if len(calls) == 1:
+            return response(content="Jia entered the Great Hall and fought bravely.", finish="length", completion=50000)
+        return response(content="Jia entered the Great Hall.", finish="stop", completion=10)
+    client.chat.completions.create = create
+    request_kwargs = kwargs()
+    path = paid_request_journal_path(project.data_dir / "provider_request_journal", "chapter_translation", 1)
+    result = run_translation_stage(
+        policy=module.current_production_operation_policy(), initial_kwargs=request_kwargs,
+        request=lambda operation, body, binding: module.journaled_chat_request(
+            operation, 1, "甲", body, **({"translation_text": binding} if binding else {})),
+        prove_initial=lambda: load_matching_journal(
+            path, module._chat_request_identity("chapter_translation", 1, "甲", request_kwargs)),
+        combine_stats=module.combine_stats, emit=lambda *a, **k: None)
+    assert result.recovery_used and result.finish_reason == "stop" and not result.failure
+    assert result.content == "Jia entered the Great Hall."
+    assert len(calls) == 2 and budget.api_calls == 2
+    assert all(body["model"] == "deepseek-v4.1-flash" and body["max_completion_tokens"] == 50000
+               for body, _ in calls)
+    assert calls[0][1] == calls[1][1]
+    assert calls[0][1]["x-opencode-session"] == opencode.opencode_go_session_id("fixture", 1)
+    stats = result.stats
+    assert stats["provider"] == "opencode_go"
+    assert len(stats["translation_accepted_operations"]) == 2
+    assert stats["cost_usd"] == pytest.approx(sum(item["stats"]["cost_usd"]
+                                                    for item in stats["translation_accepted_operations"]))
+    provenance = result.pending_provenance()
+    assert provenance["opencode_go_reasoning_saturation_recovery_used"] is True
+    assert provenance["translation_recovery_used"] is True
+    assert provenance["translation_recovery_max_tokens"] == 50000
+    assert provenance["translation_provider"] == "opencode_go"
+    assert provenance["cap_failure_shape"] == "visible_truncated"
+    meta = {**provenance, "translation_stats": stats, "chapter": 1, "finish_reason": "stop"}
+    validate_recovery_provenance(meta)
+    pending = project.pending_dir / "0001.json"
+    pending.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    pending.with_suffix(".md").write_text(result.content, encoding="utf-8")
+    from production_provider_runtime import provider_identity
+    from production_provider_runtime import canonical_pending_provenance
+    records = load_recorded_recovery_prefix(pending, {**meta, "stage": "translation_recovery_recorded"})
+    assert len(records) == 2 and records[0]["provider"] == records[1]["provider"] == "opencode_go"
+    assert records[1]["operation_kind"] == "opencode_go_chapter_translation_cap_recovery_v1"
+    # Pending compatibility accepts the recorded recovery provenance only when fully proven.
+    compat_meta = {**meta, **provider_identity(PROVIDER, "v41-flash"), "translation_provider": "opencode_go",
+                   "translation_provider_identity": provider_identity(PROVIDER, "v41-flash"),
+                   "translation_wire_model": "deepseek-v4.1-flash",
+                   "translation_model": "deepseek-flash",
+                   "translation_request_sha256": records[0]["wire_request_sha256"]}
+    # The model record also needs the logical model and recovery keys for canonical provenance.
+    canonical = canonical_pending_provenance(compat_meta, approved_identity=provider_identity(PROVIDER, "v41-flash"))
+    assert canonical["translation_provider"] == "opencode_go"
+    assert canonical["opencode_go_reasoning_saturation_recovery_used"] is True
 
 
 def test_opencode_go_state_aggregate_stats_validation():

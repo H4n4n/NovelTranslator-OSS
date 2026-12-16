@@ -156,8 +156,10 @@ def recovery_module(meta):
         import production_goat_saturation_recovery as recovery
     elif revision == "goat-cap-failure-recovery-v2":
         import production_goat_cap_recovery as recovery
+    elif revision == "opencode-go-cap-failure-recovery-v1":
+        import production_opencode_go_cap_recovery as recovery
     else:
-        raise ProductionProviderError("unknown GOAT recovery revision")
+        raise ProductionProviderError("unknown bounded recovery revision")
     return recovery
 
 
@@ -193,6 +195,10 @@ def pending_provider_compatibility(meta, identity):
         digest = meta.get("translation_request_sha256")
         if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
             raise ProductionProviderError(f"{label} pending lacks immutable translation request SHA")
+        if provider == PROVIDER_OPENCODE_GO and meta.get("translation_recovery_used") is True:
+            if meta.get("opencode_go_reasoning_saturation_recovery_used") is not True:
+                raise ProductionProviderError("OpenCode Go pending recovery provenance flag mismatch")
+            recovery_module(meta).validate_provenance(meta)
     return {"pending_provider": declared, "effective_provider": provider,
             "provider_compatible": True}
 
@@ -231,7 +237,7 @@ def inspect_pending_provider(pending_dir, identity, *, ignored_pending_chapters=
                     or record.get("operation_kind") != "chapter_translation"
                     or record.get("wire_request_sha256") != meta["translation_request_sha256"]):
                     raise ProductionProviderError(f"{label} pending translation journal provenance mismatch")
-            if meta.get("goat_reasoning_saturation_recovery_used") is True:
+            if meta.get("goat_reasoning_saturation_recovery_used") is True or meta.get("opencode_go_reasoning_saturation_recovery_used") is True:
                 from production_translation_recovery_prefix import load_recorded_recovery_prefix
                 prefix_meta = dict(meta, stage="translation_recovery_recorded")
                 # QA repairs may alter pending text; the original paid chain is still proven.
@@ -308,6 +314,14 @@ def canonical_pending_provenance(meta, *, approved_identity=None):
                     "translation_recovery_strategy", "translation_recovery_max_tokens")
                 record.update({key: copy.deepcopy(value) for key, value in meta.items()
                                if key in keys or key in ("production_policy_revision", "production_policy_sha256", "cap_failure_shape", "reasoning_effort") or key.startswith(("initial_", "recovery_"))})
+        elif meta.get("opencode_go_reasoning_saturation_recovery_used") is True:
+            recovery_module(meta).validate_provenance(meta)
+            keys = ("opencode_go_reasoning_saturation_recovery_used", "translation_recovery_used",
+                "initial_translation_operation_id", "recovery_translation_operation_id",
+                "translation_recovery_policy_revision", "translation_recovery_policy_sha256",
+                "translation_recovery_strategy", "translation_recovery_max_tokens")
+            record.update({key: copy.deepcopy(value) for key, value in meta.items()
+                           if key in keys or key in ("production_policy_revision", "production_policy_sha256", "cap_failure_shape", "reasoning_effort") or key.startswith(("initial_", "recovery_"))})
     elif meta.get("translation_provider") not in (None, PROVIDER_DIRECT_DEEPSEEK):
         raise ProductionProviderError("unknown pending provider provenance")
     return record

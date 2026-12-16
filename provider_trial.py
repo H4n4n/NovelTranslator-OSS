@@ -49,6 +49,8 @@ class TrialProvider:
     max_concurrent: int
     # Name of the header carrying the run's session id, for providers that ask for one; "" sends none.
     session_header: str = ""
+    # Prices multiply by this during DeepSeek's peak UTC windows (Mon-Fri 01:00-04:00, 06:00-10:00).
+    peak_multiplier: float = 1.0
 
 
 def engine_version():
@@ -73,6 +75,18 @@ TRIAL_PROVIDERS = {
         cache_hit_usd_per_million=0.002,
         max_concurrent=15,
     ),
+    "opencode_go": TrialProvider(
+        name="opencode_go",
+        base_url="https://opencode.ai/inference/go/openai/v1",
+        model="deepseek-v4.1-flash",
+        key_env="OPENCODE_GO_API_KEY",
+        input_usd_per_million=0.15,
+        output_usd_per_million=0.60,
+        cache_hit_usd_per_million=0.003,
+        max_concurrent=4,
+        session_header="x-opencode-session",
+        peak_multiplier=2.0,
+    ),
 }
 COMPLETION_TOKENS = 50_000
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
@@ -83,19 +97,35 @@ class TrialError(RuntimeError):
     pass
 
 
-def usage_cost(provider, usage):
+def peak_price_factor(provider, moment=None):
+    """Price multiplier for ``moment``: the provider's peak multiplier in peak hours, else 1.0."""
+    if provider.peak_multiplier == 1.0:
+        return 1.0
+    from noveltranslator_core import is_deepseek_peak_time
+    if moment is None:
+        moment = datetime.now(timezone.utc)
+    elif isinstance(moment, str):
+        moment = datetime.fromisoformat(moment)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return provider.peak_multiplier if is_deepseek_peak_time(moment.astimezone(timezone.utc)) else 1.0
+
+
+def usage_cost(provider, usage, moment=None):
     prompt = int(usage.get("prompt_tokens") or 0)
     completion = int(usage.get("completion_tokens") or 0)
     details = usage.get("prompt_tokens_details") or {}
     hit = int(usage.get("prompt_cache_hit_tokens") or details.get("cached_tokens") or 0)
-    return ((prompt - hit) * provider.input_usd_per_million + hit * provider.cache_hit_usd_per_million
+    return peak_price_factor(provider, moment) * (
+            (prompt - hit) * provider.input_usd_per_million + hit * provider.cache_hit_usd_per_million
             + completion * provider.output_usd_per_million) / 1e6
 
 
-def worst_case_cost(provider, messages):
+def worst_case_cost(provider, messages, moment=None):
     # About one token per two characters of prompt is generous for Korean and Chinese.
     prompt = sum(len(m["content"]) for m in messages) // 2 + 1
-    return (prompt * provider.input_usd_per_million + COMPLETION_TOKENS * provider.output_usd_per_million) / 1e6
+    return peak_price_factor(provider, moment) * (
+            prompt * provider.input_usd_per_million + COMPLETION_TOKENS * provider.output_usd_per_million) / 1e6
 
 
 def trial_messages(project, profile, system_prompt, chapter, glossary_entries):
@@ -211,10 +241,11 @@ def run_trial(project, provider, send, *, first, last, cap, run_name, reasoning_
             return number, "pause.flag is set"
         messages = trial_messages(project, profile, system_prompt, chapter, glossary)
         body = request_body(provider, messages, reasoning_effort)
-        reserve = worst_case_cost(provider, messages)
+        started_at = datetime.now(timezone.utc)
+        reserve = worst_case_cost(provider, messages, started_at)
         if not budget.reserve(reserve):
             return number, "budget reached"
-        started = datetime.now(timezone.utc).isoformat()
+        started = started_at.isoformat()
         sent_marker.write_text(started, encoding="utf-8")
         try:
             response, retries = send_with_retries(send, body, sleep=sleep)
@@ -222,7 +253,7 @@ def run_trial(project, provider, send, *, first, last, cap, run_name, reasoning_
             budget.settle(reserve, 0.0)
             return number, f"failed: {type(exc).__name__}: {str(exc)[:200]}"
         usage = response.get("usage") or {}
-        cost = usage_cost(provider, usage)
+        cost = usage_cost(provider, usage, started)
         budget.settle(reserve, cost)
         choice = (response.get("choices") or [{}])[0]
         english = ((choice.get("message") or {}).get("content") or "").strip()

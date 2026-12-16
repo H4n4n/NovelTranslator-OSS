@@ -270,9 +270,11 @@ class Sender:
 
     def wait_for_permission(self):
         while True:
-            # A trial provider has no peak pricing, so only pause.flag holds it.
+            # A trial provider with flat prices ignores off-peak hours; one with peak pricing waits.
+            peak_priced = self.trial is not None and self.trial.peak_multiplier != 1.0
             blocker = api_permission_blocker(self.project.pause_file.exists(),
-                                             self.project.config.off_peak_only and not self.trial, self.clock())
+                                             self.project.config.off_peak_only and (not self.trial or peak_priced),
+                                             self.clock())
             if blocker is None:
                 return
             with self._lock:
@@ -407,7 +409,7 @@ class Sender:
         if not isinstance(usage.get("prompt_tokens"), int) or not isinstance(usage.get("completion_tokens"), int):
             raise ReviewStop(f"{trial.name} answered without token usage")
         choice = (raw.get("choices") or [{}])[0]
-        cost = usage_cost(trial, usage)
+        cost = usage_cost(trial, usage, result["response"].get("request_started_utc"))
         stats = {"cost_usd": cost, "prompt_tokens": usage["prompt_tokens"],
                  "completion_tokens": usage["completion_tokens"], "provider": trial.name}
         if result["api_called"]:

@@ -5,9 +5,10 @@ import json
 import re
 from copy import deepcopy
 from production_provider_contract import (
-    PROVIDER_COMMAND_CODE, PROVIDER_DIRECT_DEEPSEEK,
-    ACCOUNTING_COMMAND_CODE_CREDIT, ACCOUNTING_DEEPSEEK_USD,
-    PRICING_UNIT_COMMAND_CODE, PRICING_UNIT_DEEPSEEK,
+    PROVIDER_COMMAND_CODE, PROVIDER_DIRECT_DEEPSEEK, PROVIDER_OPENCODE_GO, BOUNDED_PROVIDERS,
+    ACCOUNTING_COMMAND_CODE_CREDIT, ACCOUNTING_DEEPSEEK_USD, ACCOUNTING_OPENCODE_GO_ALLOWANCE,
+    PRICING_UNIT_COMMAND_CODE, PRICING_UNIT_DEEPSEEK, PRICING_UNIT_OPENCODE_GO,
+    OPENCODE_GO_PRICING_VERSION,
 )
 from production_provider_errors import ProductionProviderError
 from benchmark_longitudinal_g7d_accounting_policy import PRICING_VERSION as GOAT_VERSION
@@ -16,6 +17,25 @@ TOTAL_FIELDS = ("total_prompt_tokens", "total_completion_tokens", "total_cache_h
                 "total_cache_miss_tokens", "estimated_cost_usd", "rate_correct_cost_usd")
 GOAT_METADATA = dict(provider=PROVIDER_COMMAND_CODE, accounting=ACCOUNTING_COMMAND_CODE_CREDIT,
     pricing_unit=PRICING_UNIT_COMMAND_CODE, pricing_version=GOAT_VERSION, provider_invoice_claimed=False)
+OPENCODE_GO_METADATA = dict(provider=PROVIDER_OPENCODE_GO, accounting=ACCOUNTING_OPENCODE_GO_ALLOWANCE,
+    pricing_unit=PRICING_UNIT_OPENCODE_GO, pricing_version=OPENCODE_GO_PRICING_VERSION,
+    provider_invoice_claimed=False)
+BOUNDED_METADATA = {PROVIDER_COMMAND_CODE: GOAT_METADATA, PROVIDER_OPENCODE_GO: OPENCODE_GO_METADATA}
+
+
+def _bounded_label(provider):
+    return "GOAT" if provider == PROVIDER_COMMAND_CODE else "OpenCode Go"
+
+
+def _bounded_snapshot(provider, request_started_utc):
+    if provider == PROVIDER_COMMAND_CODE:
+        from benchmark_longitudinal_g7d_accounting_policy import pricing_snapshot
+        from production_provider_contract import COMMAND_CODE_DEEPSEEK_V41_FLASH
+        return pricing_snapshot(COMMAND_CODE_DEEPSEEK_V41_FLASH, request_started_utc)
+    if provider == PROVIDER_OPENCODE_GO:
+        from opencode_go_provider import opencode_go_pricing_snapshot
+        return opencode_go_pricing_snapshot(request_started_utc)
+    raise ProductionProviderError("unknown bounded provider accounting snapshot")
 
 ACCOUNTING_SCHEMA_VERSION = 2
 MIGRATION_REVISION = "direct-to-goat-accounting-epoch-v1"
@@ -195,6 +215,10 @@ def accounting_report_lines(progress):
         lines.append("Active GOAT accounting (USD credit-equivalent; provider_invoice_claimed=false): "
             f"estimated ${progress.get('estimated_cost_usd', 0):.6f}; "
             f"rate-correct ${progress.get('rate_correct_cost_usd', 0):.6f}")
+    elif progress.get("provider") == PROVIDER_OPENCODE_GO:
+        lines.append("Active OpenCode Go accounting (USD plan allowance; provider_invoice_claimed=false): "
+            f"estimated ${progress.get('estimated_cost_usd', 0):.6f}; "
+            f"rate-correct ${progress.get('rate_correct_cost_usd', 0):.6f}")
     return lines
 
 
@@ -203,12 +227,16 @@ def validate_progress_accounting(progress, *, expected_provider=None, direct_pri
         raise ProductionProviderError("progress accounting must be an object")
     _validate_epochs(progress)
     provider = progress.get("provider", PROVIDER_DIRECT_DEEPSEEK)
-    if provider == PROVIDER_COMMAND_CODE:
-        if any(progress.get(key) != value for key, value in GOAT_METADATA.items()) or progress.get("provider_invoice_claimed") is not False:
-            raise ProductionProviderError("GOAT progress accounting metadata mismatch")
+    if provider in BOUNDED_METADATA:
+        metadata = BOUNDED_METADATA[provider]
+        label = _bounded_label(provider)
+        if any(progress.get(key) != value for key, value in metadata.items()) or progress.get("provider_invoice_claimed") is not False:
+            raise ProductionProviderError(f"{label} progress accounting metadata mismatch")
     elif provider == PROVIDER_DIRECT_DEEPSEEK:
         if progress.get("pricing_version") == GOAT_VERSION:
             raise ProductionProviderError("GOAT metadata cannot be accounted as direct DeepSeek")
+        if progress.get("pricing_version") == OPENCODE_GO_PRICING_VERSION:
+            raise ProductionProviderError("OpenCode Go metadata cannot be accounted as direct DeepSeek")
         for key, value in (("accounting", ACCOUNTING_DEEPSEEK_USD), ("pricing_unit", PRICING_UNIT_DEEPSEEK)):
             if key in progress and progress[key] != value:
                 raise ProductionProviderError("direct progress accounting metadata mismatch")
@@ -223,8 +251,9 @@ def validate_progress_accounting(progress, *, expected_provider=None, direct_pri
             raise ProductionProviderError("invalid cumulative accounting total: " + key)
         nonzero |= value != 0
     if expected_provider is not None and provider != expected_provider:
-        # Only legacy/direct zero state may adopt GOAT. Explicit GOAT stays bound.
-        if nonzero or provider == PROVIDER_COMMAND_CODE:
+        # Only legacy/direct zero state may adopt a bounded provider. Explicit
+        # bounded state stays bound to its provider.
+        if nonzero or provider in BOUNDED_PROVIDERS:
             raise ProductionProviderError("cross-provider cumulative accounting mixing forbidden")
     return provider
 
@@ -232,7 +261,7 @@ def validate_progress_accounting(progress, *, expected_provider=None, direct_pri
 def bind_progress_accounting(progress, stats):
     provider = stats.get("provider", PROVIDER_COMMAND_CODE if
         stats.get("accounting") == ACCOUNTING_COMMAND_CODE_CREDIT else PROVIDER_DIRECT_DEEPSEEK)
-    if provider not in (PROVIDER_DIRECT_DEEPSEEK, PROVIDER_COMMAND_CODE):
+    if provider not in (PROVIDER_DIRECT_DEEPSEEK, PROVIDER_COMMAND_CODE, PROVIDER_OPENCODE_GO):
         raise ProductionProviderError("unknown operation accounting provider")
     if provider == PROVIDER_DIRECT_DEEPSEEK:
         for key, value in (("accounting", ACCOUNTING_DEEPSEEK_USD), ("pricing_unit", PRICING_UNIT_DEEPSEEK)):
@@ -240,30 +269,42 @@ def bind_progress_accounting(progress, stats):
                 raise ProductionProviderError("direct operation accounting metadata mismatch")
         if stats.get("pricing_version") == GOAT_VERSION:
             raise ProductionProviderError("GOAT rate card cannot be accounted as direct DeepSeek")
+        if stats.get("pricing_version") == OPENCODE_GO_PRICING_VERSION:
+            raise ProductionProviderError("OpenCode Go rate card cannot be accounted as direct DeepSeek")
     validate_progress_accounting(progress, expected_provider=provider)
-    if provider == PROVIDER_COMMAND_CODE:
-        if any(stats.get(key) != value for key, value in GOAT_METADATA.items()):
-            raise ProductionProviderError("GOAT response accounting metadata mismatch")
-        progress.update(GOAT_METADATA)
+    if provider in BOUNDED_METADATA:
+        metadata = BOUNDED_METADATA[provider]
+        label = _bounded_label(provider)
+        if any(stats.get(key) != value for key, value in metadata.items()):
+            raise ProductionProviderError(f"{label} response accounting metadata mismatch")
+        progress.update(metadata)
 
 
 def combine_goat_stats(combine_numeric, *items):
     from benchmark_longitudinal_g7j_reasoning_budget import reasoning_usage_diagnostics
     out = combine_numeric(*items)
-    paid = [item for item in items if item and (item.get("provider") == PROVIDER_COMMAND_CODE
+    paid = [item for item in items if item and (item.get("provider") in BOUNDED_PROVIDERS
             or any(item.get(key, 0) for key in ("prompt_tokens", "completion_tokens", "cost_usd", "rate_correct_cost_usd")))]
-    for item in paid:
-        if any(item.get(key) != value for key, value in GOAT_METADATA.items()):
-            raise ProductionProviderError("mixed GOAT operation accounting forbidden")
-        reasoning_usage_diagnostics(completion_tokens=item["completion_tokens"],
-            reasoning_tokens=item.get("reasoning_tokens"),
-            reasoning_tokens_exposed=item.get("reasoning_tokens_exposed", False))
     if paid:
+        providers = {item.get("provider") for item in paid if item.get("provider") is not None}
+        if len(providers) > 1:
+            raise ProductionProviderError("mixed bounded provider operation accounting forbidden")
+        provider = next(iter(providers), PROVIDER_COMMAND_CODE)
+        if provider not in BOUNDED_METADATA:
+            raise ProductionProviderError("unknown bounded provider operation accounting")
+        metadata = BOUNDED_METADATA[provider]
+        label = _bounded_label(provider)
+        for item in paid:
+            if any(item.get(key) != value for key, value in metadata.items()):
+                raise ProductionProviderError(f"mixed {label} operation accounting forbidden")
+            reasoning_usage_diagnostics(completion_tokens=item["completion_tokens"],
+                reasoning_tokens=item.get("reasoning_tokens"),
+                reasoning_tokens_exposed=item.get("reasoning_tokens_exposed", False))
         # Keep individual rate snapshots when repairs span multiple requests.
         # Flatten prior aggregates so validation never counts a subtotal twice.
         out["accounting_components"] = [deepcopy(component) for item in paid
             for component in item.get("accounting_components", [item])]
-        out.update(GOAT_METADATA)
+        out.update(metadata)
         exposed = all(item.get("reasoning_tokens_exposed") is True for item in paid)
         out.update(reasoning_usage_diagnostics(completion_tokens=out["completion_tokens"],
             reasoning_tokens=sum(item["reasoning_tokens"] for item in paid) if exposed else None,
@@ -272,47 +313,50 @@ def combine_goat_stats(combine_numeric, *items):
 
 
 def validate_goat_stats(stats):
-    """Validate a saved single-call GOAT envelope against the frozen rate card."""
+    """Validate a saved bounded-provider envelope against its rate card."""
     from decimal import Decimal
-    from benchmark_longitudinal_g7d_accounting_policy import pricing_snapshot
-    from production_provider_contract import COMMAND_CODE_DEEPSEEK_V41_FLASH
     from benchmark_longitudinal_g7j_reasoning_budget import reasoning_usage_diagnostics
-    if any(stats.get(key) != value for key, value in GOAT_METADATA.items() if key != "provider"):
-        raise ProductionProviderError("GOAT stats accounting metadata mismatch")
-    if stats.get("provider", PROVIDER_COMMAND_CODE) != PROVIDER_COMMAND_CODE or stats.get("provider_invoice_claimed") is not False:
+    provider = stats.get("provider", PROVIDER_COMMAND_CODE)
+    if provider not in BOUNDED_METADATA:
         raise ProductionProviderError("GOAT stats provider mismatch")
+    label = _bounded_label(provider)
+    metadata = BOUNDED_METADATA[provider]
+    if any(stats.get(key) != value for key, value in metadata.items() if key != "provider"):
+        raise ProductionProviderError(f"{label} stats accounting metadata mismatch")
+    if stats.get("provider", PROVIDER_COMMAND_CODE) != provider or stats.get("provider_invoice_claimed") is not False:
+        raise ProductionProviderError(f"{label} stats provider mismatch")
     if "accounting_components" in stats:
         components = stats["accounting_components"]
         if not isinstance(components, list) or not components or any(
             not isinstance(item, dict) or "accounting_components" in item for item in components):
-            raise ProductionProviderError("GOAT invalid accounting components")
+            raise ProductionProviderError(f"{label} invalid accounting components")
         for item in components:
             validate_goat_stats(item)
         for key in ("prompt_tokens", "completion_tokens", "cache_hit_tokens", "cache_miss_tokens", "cost_usd", "rate_correct_cost_usd"):
             value = stats.get(key)
             if type(value) not in (int, float) or not math.isfinite(value) or abs(value - sum(item[key] for item in components)) > 1e-12:
-                raise ProductionProviderError("GOAT accounting component sum mismatch")
+                raise ProductionProviderError(f"{label} accounting component sum mismatch")
         exposed = all(item.get("reasoning_tokens_exposed") is True for item in components)
         expected = reasoning_usage_diagnostics(completion_tokens=stats["completion_tokens"],
             reasoning_tokens=sum(item["reasoning_tokens"] for item in components) if exposed else None,
             reasoning_tokens_exposed=exposed)
         if any(stats.get(key) != value for key, value in expected.items()) or (not exposed and "visible_completion_tokens" in stats):
-            raise ProductionProviderError("GOAT aggregate reasoning diagnostic mismatch")
+            raise ProductionProviderError(f"{label} aggregate reasoning diagnostic mismatch")
         return
     for key in ("prompt_tokens", "completion_tokens", "cache_hit_tokens", "cache_miss_tokens"):
         if type(stats.get(key)) is not int or stats[key] < 0:
-            raise ProductionProviderError("GOAT stats invalid token count")
-    rates = pricing_snapshot(COMMAND_CODE_DEEPSEEK_V41_FLASH, stats["request_started_utc"])
+            raise ProductionProviderError(f"{label} stats invalid token count")
+    rates = _bounded_snapshot(provider, stats["request_started_utc"])
     for key in ("pricing_period", "cache_hit_rate_per_million", "cache_miss_rate_per_million", "output_rate_per_million"):
         if stats.get(key) != rates[key]:
-            raise ProductionProviderError("GOAT stats frozen rate mismatch")
+            raise ProductionProviderError(f"{label} stats frozen rate mismatch")
     cost = float((Decimal(stats["cache_hit_tokens"]) * Decimal(str(rates["cache_hit_rate_per_million"]))
         + Decimal(stats["cache_miss_tokens"]) * Decimal(str(rates["cache_miss_rate_per_million"]))
         + Decimal(stats["completion_tokens"]) * Decimal(str(rates["output_rate_per_million"]))) / Decimal(1_000_000))
     for key in ("cost_usd", "rate_correct_cost_usd"):
         if type(stats.get(key)) not in (int, float) or not math.isfinite(stats[key]) or abs(stats[key] - cost) > 1e-12:
-            raise ProductionProviderError("GOAT stats cost mismatch")
+            raise ProductionProviderError(f"{label} stats cost mismatch")
     diagnostic = reasoning_usage_diagnostics(completion_tokens=stats["completion_tokens"],
         reasoning_tokens=stats.get("reasoning_tokens"), reasoning_tokens_exposed=stats.get("reasoning_tokens_exposed", False))
     if "visible_completion_tokens" in stats and stats["visible_completion_tokens"] != diagnostic.get("visible_completion_tokens"):
-        raise ProductionProviderError("GOAT visible completion diagnostic mismatch")
+        raise ProductionProviderError(f"{label} visible completion diagnostic mismatch")

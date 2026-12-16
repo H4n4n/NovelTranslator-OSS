@@ -197,6 +197,7 @@ novel_project.py
 novel_runner.py
 noveltranslator_core.py
 noveltranslator_observability.py
+opencode_go_provider.py
 operator_preflight.py
 pending_recovery_execute.py
 pending_recovery_plan.py
@@ -226,6 +227,8 @@ production_goat_state_policy_migration.py
 production_goat_state_terminal_recovery.py
 production_historical_lineage.py
 production_lifecycle.py
+production_opencode_go_cap_recovery.py
+production_opencode_go_glossary_review_recovery.py
 production_operation_policy.py
 production_output_runtime.py
 production_paid_request_journal.py
@@ -461,6 +464,7 @@ tests/test_novel_profile_advisor.py
 tests/test_novel_runner.py
 tests/test_novels_root.py
 tests/test_observability.py
+tests/test_opencode_go_provider.py
 tests/test_operator_preflight.py
 tests/test_ownership_clash_details.py
 tests/test_pending_provider_completion_gate.py

@@ -2738,11 +2738,12 @@ def validate_stats_record(stats, label, allow_unpriced_zero=False):
             if abs(stats[key] - expected) > (1e-12 if key.endswith("cost_usd") else 0):
                 errors.append(f"{label}.{key} does not equal accepted operation sum")
         return errors
-    if stats.get("provider") == "command_code_provider" or stats.get("accounting") == "command_code_credit_equivalent":
+    if (stats.get("provider") in ("command_code_provider", "opencode_go")
+            or stats.get("accounting") in ("command_code_credit_equivalent", "opencode_go_plan_allowance")):
         from production_accounting import validate_goat_stats
         try:
             validate_goat_stats(stats)
-        except (ValueError, KeyError, TypeError) as exc:
+        except (ValueError, KeyError, TypeError, RuntimeError) as exc:
             errors.append(f"{label}: {exc}")
         return errors
     period = stats.get("pricing_period")

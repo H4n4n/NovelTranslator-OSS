@@ -315,6 +315,25 @@ def send_with_command_code(key):
     return send
 
 
+def send_with_opencode_go(key, *, session_id):
+    """OpenCode Go sender: production model at low reasoning, with the usual retries."""
+    from opencode_go_provider import (OPENCODE_GO_DEEPSEEK_V41_FLASH as MODEL, account_opencode_go_usage,
+                                      build_opencode_go_request, create_opencode_go_client,
+                                      send_opencode_go_request_once)
+    from provider_retry_policy import send_with_retries
+    client = create_opencode_go_client(api_key=key)
+
+    def send(messages):
+        started = datetime.now(timezone.utc).isoformat()
+        wire = build_opencode_go_request(messages=messages, max_output_tokens=MAX_COMPLETION_TOKENS)
+        raw = send_with_retries(lambda: send_opencode_go_request_once(client, wire, session_id=session_id))
+        choice = raw.choices[0]
+        usage = dict(prompt_tokens=raw.usage.prompt_tokens, completion_tokens=raw.usage.completion_tokens)
+        stats = _cost(raw, started, account_opencode_go_usage, MODEL)
+        return choice.message.content, choice.finish_reason, {**usage, **stats}
+    return send
+
+
 def _cost(raw, started, account, model):
     from benchmark_longitudinal_provider import build_provider_request_identity, normalize_provider_response
     identity = build_provider_request_identity(request_body={"model": model, "messages": []})

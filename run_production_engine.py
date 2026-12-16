@@ -17,7 +17,7 @@ remains only a compatibility entry point.
 
 from contextlib import contextmanager
 from production_provider_runtime import (provider_identity, inspect_pending_provider, install_goat_provenance, selected_provider, reject_unattended_goat)
-from production_provider_contract import PROVIDER_COMMAND_CODE
+from production_provider_contract import PROVIDER_COMMAND_CODE, PROVIDER_OPENCODE_GO, BOUNDED_PROVIDERS
 import importlib.util
 import os
 import sys
@@ -170,7 +170,7 @@ def prepare_production_runtime(
             raise RuntimeError("pending migration identity is not the exact reviewed 50K/8K snapshot")
     provider_records = inspect_pending_provider(pending_dir, pending_identity,
         ignored_pending_chapters=ignored_pending_chapters)
-    if backend_identity["provider"] == PROVIDER_COMMAND_CODE:
+    if backend_identity["provider"] in BOUNDED_PROVIDERS:
         pending_provenance = install_goat_provenance(core_module, config, pending_dir, pending_identity)
         committed_qa_provenance = pending_provenance
     else:
@@ -339,6 +339,36 @@ def activated_goat_transport(module, expected_identity, *, budget=None):
             client = create_command_code_client(api_key=key)
             key = None
             install_goat_runtime(module, provider_client=client, budget=budget)
+            yield
+        finally:
+            runtime = getattr(module, "_production_goat_runtime", None)
+            if runtime is not None:
+                runtime["release_transport"]()
+            module.client = None
+            if client is not None:
+                close = getattr(client, "close", None)
+                if callable(close):
+                    close()
+            client = None
+
+
+@contextmanager
+def activated_opencode_go_transport(module, expected_identity, *, budget=None):
+    """Paid activation seam for OpenCode Go. Callers already verified authorization/state."""
+    from opencode_go_provider import (
+        create_opencode_go_client, opencode_go_api_key_scope,
+    )
+    from production_goat_runtime import install_goat_runtime, GoatBudget
+    if not isinstance(budget, GoatBudget):
+        raise RuntimeError("OpenCode Go activation requires an explicit bounded budget before credentials")
+    if provider_identity(PROVIDER_OPENCODE_GO, module.MODEL) != expected_identity:
+        raise RuntimeError("OpenCode Go activation provider/policy drift before credentials")
+    client = None
+    with opencode_go_api_key_scope() as key:
+        try:
+            client = create_opencode_go_client(api_key=key)
+            key = None
+            install_goat_runtime(module, provider_client=client, budget=budget, provider=PROVIDER_OPENCODE_GO)
             yield
         finally:
             runtime = getattr(module, "_production_goat_runtime", None)

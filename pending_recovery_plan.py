@@ -8,7 +8,7 @@ repository-owned recovery/runtime manifest into a deterministic approval token.
 """
 
 from production_provider_runtime import authorization_provider, provider_identity
-from production_provider_contract import PROVIDER_COMMAND_CODE
+from production_provider_contract import PROVIDER_COMMAND_CODE, PROVIDER_OPENCODE_GO, BOUNDED_PROVIDERS
 import argparse
 import hashlib
 import json
@@ -440,7 +440,7 @@ def build_pending_recovery_plan(
         "effective_provider": provider_binding["provider"],
         "provider": provider_binding["provider"],
         "budget_unit": provider_binding["pricing_unit"],
-        "max_credit_equivalent_usd": (max_cost_usd if provider_binding["provider"] == PROVIDER_COMMAND_CODE else None),
+        "max_credit_equivalent_usd": (max_cost_usd if provider_binding["provider"] in BOUNDED_PROVIDERS else None),
         "novel_id": project.config.id,
         "target_chapter": target,
         "pending_status": pending_status,
@@ -474,7 +474,7 @@ def build_pending_recovery_plan(
         "effective_provider": provider_binding["provider"],
         "provider": provider_binding["provider"],
         "budget_unit": provider_binding["pricing_unit"],
-        "max_credit_equivalent_usd": (max_cost_usd if provider_binding["provider"] == PROVIDER_COMMAND_CODE else None),
+        "max_credit_equivalent_usd": (max_cost_usd if provider_binding["provider"] in BOUNDED_PROVIDERS else None),
         "mode": PLAN_MODE,
         "state_fingerprint": state_fingerprint,
         "novel_id": project.config.id,
@@ -500,7 +500,7 @@ def build_pending_recovery_plan(
         "effective_provider": provider_binding["provider"],
         "provider": provider_binding["provider"],
         "budget_unit": provider_binding["pricing_unit"],
-        "max_credit_equivalent_usd": (max_cost_usd if provider_binding["provider"] == PROVIDER_COMMAND_CODE else None),
+        "max_credit_equivalent_usd": (max_cost_usd if provider_binding["provider"] in BOUNDED_PROVIDERS else None),
         "status": "READY",
         "paid_execution_authorized": False,
         "api_calls": 0,
@@ -565,6 +565,9 @@ def _print_human(plan):
     if plan.get("provider") == PROVIDER_COMMAND_CODE:
         print("Provider: command_code_provider; budget/accounting: credit-equivalent USD (no invoice claim)")
         print(json.dumps(plan["provider_identity"], ensure_ascii=False, sort_keys=True))
+    elif plan.get("provider") == PROVIDER_OPENCODE_GO:
+        print("Provider: opencode_go; budget/accounting: Go plan allowance USD (no invoice claim)")
+        print(json.dumps(plan["provider_identity"], ensure_ascii=False, sort_keys=True))
     print("=" * 70)
     print("BOUNDED EXISTING-PENDING RECOVERY — READ-ONLY PLAN")
     print("=" * 70)
@@ -597,6 +600,8 @@ def _print_human(plan):
     print(f"Future raw provider-attempt ceiling: {plan['max_api_calls']}")
     if plan.get("provider") == PROVIDER_COMMAND_CODE:
         print(f"Future allowance: {plan['max_credit_equivalent_usd']:.4f} credit-equivalent USD; provider_invoice_claimed=false")
+    elif plan.get("provider") == PROVIDER_OPENCODE_GO:
+        print(f"Future allowance: {plan['max_credit_equivalent_usd']:.4f} Go plan allowance USD; provider_invoice_claimed=false")
     else:
         print(f"Future cost ceiling: ${plan['max_cost_usd']:.4f}")
     print(f"Recovery planner SHA256: {plan['recovery_planner_sha256']}")

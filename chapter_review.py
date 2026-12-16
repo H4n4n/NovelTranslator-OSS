@@ -254,14 +254,25 @@ class Sender:
     """One journaled, budgeted, paused-when-asked Command Code request per call."""
 
     def __init__(self, project, client, budget, journal_dir, *, reasoning, sleep=time.sleep,
-                 clock=lambda: datetime.now(timezone.utc), log=print, trial=None):
+                 clock=lambda: datetime.now(timezone.utc), log=print, trial=None,
+                 provider="command_code_provider", session_namespace="review"):
         from benchmark_longitudinal_capability_results import verified_reasoning_capability
         self.project, self.client, self.budget, self.journal_dir = project, client, budget, Path(journal_dir)
         # A trial provider (provider_trial.TrialProvider) replaces Command Code for this review only.
         self.trial = trial
-        self.capability = None if trial else verified_reasoning_capability(MODEL)
+        self.provider = provider
+        self.session_namespace = session_namespace
+        if trial:
+            self.capability = None
+        elif provider == "opencode_go":
+            from opencode_go_provider import OPENCODE_GO_REASONING_CAPABILITY
+            self.capability = OPENCODE_GO_REASONING_CAPABILITY
+        elif provider == "command_code_provider":
+            self.capability = verified_reasoning_capability(MODEL)
+        else:
+            raise ValueError(f"unknown review provider {provider!r}")
         if not trial and (self.capability is None or reasoning not in self.capability.levels):
-            raise ValueError(f"reasoning {reasoning!r} is not verified for {MODEL}")
+            raise ValueError(f"reasoning {reasoning!r} is not verified for {provider}")
         self.reasoning, self.sleep, self.clock, self.log = reasoning, sleep, clock, log
         self.cost_usd = 0.0
         self.calls = 0
@@ -288,6 +299,9 @@ class Sender:
         if self.trial:
             return self._ask_trial(kind, chapter, messages, max_tokens, source_sha256=source_sha256,
                                    english_sha256=english_sha256, reasoning=reasoning)
+        if self.provider == "opencode_go":
+            return self._ask_opencode_go(kind, chapter, messages, max_tokens, source_sha256=source_sha256,
+                                         english_sha256=english_sha256, reasoning=reasoning)
         from benchmark_longitudinal_provider import (build_provider_request, build_provider_request_identity,
                                                      normalize_provider_response)
         from command_code_provider_transport import account_command_code_usage, accept_command_code_response
@@ -346,6 +360,75 @@ class Sender:
         return {"content": accepted.content, "finish_reason": accepted.finish_reason,
                 "cost_usd": stats["cost_usd"], "replayed": result["replayed"]}
 
+
+    def _ask_opencode_go(self, kind, chapter, messages, max_tokens, *, source_sha256, english_sha256, reasoning):
+        """Journaled, budgeted OpenCode Go request using the production transport identity."""
+        from benchmark_longitudinal_provider import build_provider_request
+        from opencode_go_provider import (
+            OPENCODE_GO_DEEPSEEK_V41_FLASH, accept_opencode_go_response, account_opencode_go_usage,
+            build_opencode_go_request_identity, normalize_opencode_go_response, opencode_go_session_id,
+            send_opencode_go_request_once,
+        )
+        from production_goat_runtime import raw_response_record
+        from provider_retry_policy import DefiniteProviderFailure, send_with_retries
+        wire = build_provider_request(
+            model=OPENCODE_GO_DEEPSEEK_V41_FLASH, messages=messages, max_output_tokens=max_tokens,
+            reasoning_capability=self.capability, reasoning_level=reasoning or self.reasoning)
+        transport = build_opencode_go_request_identity(request_body=wire)
+        identity = request_identity(operation_kind=kind, novel_id=self.project.config.id, chapter=chapter,
+                                    provider="opencode_go", model=OPENCODE_GO_DEEPSEEK_V41_FLASH,
+                                    profile_id=self.project.config.profile, source_sha256=source_sha256,
+                                    request_payload=wire, translation_sha256=english_sha256)
+        attempt = {}
+        session_id = opencode_go_session_id(
+            f"{self.project.config.id}:{self.session_namespace}:{kind}", chapter)
+
+        def prepare():
+            self.wait_for_permission()
+            attempt["request_started_utc"] = self.clock().astimezone(timezone.utc).isoformat()
+            return dict(attempt)
+
+        def send():
+            def send_once():
+                self.budget.begin(transport.request_sha256)
+                return send_opencode_go_request_once(self.client, wire, session_id=session_id)
+
+            def log_retry(entry):
+                self.log(f"Chapter {chapter} {kind}: provider {entry['action']} ({entry.get('status')}); retrying.")
+            try:
+                return send_with_retries(send_once, log=log_retry, before_retry=self.wait_for_permission,
+                                         on_definite_failure=self.budget.retract)
+            except DefiniteProviderFailure as exc:
+                raise ReviewStop(str(exc)) from None
+            except BaseException as exc:
+                if getattr(exc, "definite_no_response", False) is not True:
+                    self.budget.blocked = True
+                raise
+
+        @contextmanager
+        def authorize():
+            with self.budget.authorize(wire, attempt["request_started_utc"]):
+                yield send
+
+        result = run_journaled_paid_request(
+            journal_path=paid_request_journal_path(self.journal_dir, kind, chapter), identity=identity,
+            save_json=atomic_write_json, prepare_attempt=prepare, send_once=send, authorize_send=authorize,
+            normalize_response=lambda raw, context: {"raw_response": raw_response_record(raw), **context})
+        recorded = result["response"]
+        normalized = normalize_opencode_go_response(recorded["raw_response"], request_identity=transport)
+        accepted = accept_opencode_go_response(transport, normalized)
+        stats = account_opencode_go_usage(
+            OPENCODE_GO_DEEPSEEK_V41_FLASH, accepted.usage, recorded["request_started_utc"])
+        stats.update(provider="opencode_go", accounting="opencode_go_plan_allowance",
+                     pricing_unit="usd_go_allowance_per_1m_tokens", provider_invoice_claimed=False,
+                     request_sha256=transport.request_sha256)
+        if result["api_called"]:
+            self.budget.account(stats)
+            with self._lock:
+                self.cost_usd += stats["cost_usd"]
+                self.calls += 1
+        return {"content": accepted.content, "finish_reason": accepted.finish_reason,
+                "cost_usd": stats["cost_usd"], "replayed": result["replayed"]}
 
     def _ask_trial(self, kind, chapter, messages, max_tokens, *, source_sha256, english_sha256, reasoning):
         """The same journaled, budgeted request sent to a trial provider and priced at its rates.
@@ -560,7 +643,7 @@ def write_report(run_dir, records, candidates, refused, summary):
 
 def review_novel(project, client, budget, *, first, last, run_name=None, parallel=150, reasoning="high",
                  verify=True, sleep=time.sleep, clock=lambda: datetime.now(timezone.utc), log=print,
-                 english_dir=None, trial=None):
+                 english_dir=None, trial=None, provider="command_code_provider"):
     """Review committed chapters first..last; returns the run summary.
 
     ``english_dir`` reviews English from another folder (a provider trial) instead of
@@ -590,7 +673,7 @@ def review_novel(project, client, budget, *, first, last, run_name=None, paralle
     rules = project.translation_addendum_file.read_text(encoding="utf-8") if project.translation_addendum_file.is_file() else ""
     entries = json.loads(project.glossary_file.read_text(encoding="utf-8")).get("entries", {})
     sender = Sender(project, client, budget, journal_dir, reasoning=reasoning, sleep=sleep, clock=clock, log=log,
-                    trial=trial)
+                    trial=trial, provider=provider, session_namespace="review")
     records, not_reviewed = {}, []
 
     def one(chapter):
@@ -666,8 +749,9 @@ def build_parser():
     parser.add_argument("--reasoning", choices=("low", "high"), default="high")
     parser.add_argument("--no-verify", action="store_true", help="skip the second request that checks findings")
     parser.add_argument("--run", help="name of the review folder under output/review (default: the range)")
-    parser.add_argument("--provider", default="command_code", help="command_code, or a provider_trial.py "
-                        "provider such as refuseless to test it as the reviewer (key from its environment variable)")
+    parser.add_argument("--provider", default="command_code", help="command_code, opencode_go (bounded "
+                        "production provider), or a provider_trial.py provider such as refuseless to test it "
+                        "as the reviewer (key from its environment variable)")
     parser.add_argument("--english-dir", help="review English from this folder (relative to the novel) instead of "
                                               "the committed chapters, e.g. output/provider_trials/<run>/chapters")
     parser.add_argument("--repo-root")
@@ -688,20 +772,35 @@ def main(argv=None):
     from production_goat_runtime import GoatBudget
     project = load_novel_project(args.novel, repo_root=args.repo_root)
     # Find and verify per chapter, each possibly sent once more at low reasoning; --budget-usd bounds the cost.
-    budget = GoatBudget(4 * (last - first + 1) + 2, args.budget_usd)
+    budget_calls = 4 * (last - first + 1) + 2
     english_dir = (project.root / args.english_dir) if args.english_dir else None
-    if args.provider != "command_code":
+    if args.provider == "opencode_go":
+        from opencode_go_provider import create_opencode_go_client, opencode_go_api_key_scope
+        from production_provider_contract import PROVIDER_OPENCODE_GO
+        with opencode_go_api_key_scope() as key:
+            client = create_opencode_go_client(api_key=key)
+            try:
+                args.parallel = min(args.parallel, 4)
+                budget = GoatBudget(budget_calls, args.budget_usd, provider=PROVIDER_OPENCODE_GO)
+                summary = review_novel(project, client, budget, first=first, last=last, run_name=args.run,
+                                       parallel=args.parallel, reasoning=args.reasoning, verify=not args.no_verify,
+                                       english_dir=english_dir, provider=PROVIDER_OPENCODE_GO)
+            finally:
+                client.close()
+        summary["provider"] = "opencode_go"
+    elif args.provider != "command_code":
         import os
         from openai import OpenAI
         from provider_trial import TRIAL_PROVIDERS, request_headers, trial_session_id
         trial = TRIAL_PROVIDERS.get(args.provider)
         if trial is None:
-            print(f"Unknown provider {args.provider!r}; choose command_code or one of {sorted(TRIAL_PROVIDERS)}.")
+            print(f"Unknown provider {args.provider!r}; choose command_code, opencode_go, or one of {sorted(TRIAL_PROVIDERS)}.")
             return 2
         key = os.environ.get(trial.key_env, "").strip()
         if not key:
             print(f"Set the {trial.key_env} environment variable to the provider's API key first.")
             return 2
+        budget = GoatBudget(budget_calls, args.budget_usd)
         # Same User-Agent and session header as provider_trial.py; one session id per review run.
         review_dir = project.root / "output" / "review" / (args.run or f"{first:04d}_{last:04d}")
         client = OpenAI(api_key=key, base_url=trial.base_url, max_retries=0, timeout=900,
@@ -712,6 +811,7 @@ def main(argv=None):
                                english_dir=english_dir, trial=trial)
         summary["provider"] = trial.name
     else:
+        budget = GoatBudget(budget_calls, args.budget_usd)
         with command_code_api_key_scope() as key:
             client = create_command_code_client(api_key=key)
             summary = review_novel(project, client, budget, first=first, last=last, run_name=args.run,

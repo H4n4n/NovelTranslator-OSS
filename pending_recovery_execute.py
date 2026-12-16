@@ -13,7 +13,7 @@ the translation-generation blocker must survive initialization; either
 invariant failing causes recovery to stop before target processing.
 """
 
-from production_provider_contract import PROVIDER_COMMAND_CODE
+from production_provider_contract import PROVIDER_COMMAND_CODE, PROVIDER_OPENCODE_GO, BOUNDED_PROVIDERS
 import argparse
 import sys
 import json
@@ -283,9 +283,10 @@ def _execute_pending_recovery_under_lock(
             "error": "",
         }
 
-    if plan.get("provider") == PROVIDER_COMMAND_CODE:
-        from production_goat_execution import execute_authorized_goat
-        return execute_authorized_goat(plan, repo_root=repo_root, recovery=True)
+    if plan.get("provider") in BOUNDED_PROVIDERS:
+        from production_goat_execution import execute_authorized_bounded_provider
+        return execute_authorized_bounded_provider(plan, repo_root=repo_root, recovery=True,
+            provider=plan["provider"])
 
     project = load_novel_project(novel_id, repo_root=repo_root)
     config = resolve_translation_model(plan["auxiliary_model"])
@@ -475,6 +476,9 @@ def _print_human(report):
     if report.get("provider") == PROVIDER_COMMAND_CODE:
         print("Provider: command_code_provider; budget/accounting: credit-equivalent USD (no invoice claim)")
         print(json.dumps(report["provider_identity"], ensure_ascii=False, sort_keys=True))
+    elif report.get("provider") == PROVIDER_OPENCODE_GO:
+        print("Provider: opencode_go; budget/accounting: Go plan allowance USD (no invoice claim)")
+        print(json.dumps(report["provider_identity"], ensure_ascii=False, sort_keys=True))
     print("=" * 70)
     print("BOUNDED EXISTING-PENDING RECOVERY EXECUTOR")
     print("=" * 70)
@@ -496,6 +500,10 @@ def _print_human(report):
     print(f"API calls: {report.get('api_calls', 0)}")
     if report.get("provider") == PROVIDER_COMMAND_CODE:
         print(f"Actual accounted usage: {report.get('actual_cost_usd', 0.0):.6f} credit-equivalent USD; provider_invoice_claimed=false")
+        print("Unaccounted provider response: " + (
+            "YES" if report.get("unaccounted_provider_response") else "NO"))
+    elif report.get("provider") == PROVIDER_OPENCODE_GO:
+        print(f"Actual accounted usage: {report.get('actual_cost_usd', 0.0):.6f} Go plan allowance USD; provider_invoice_claimed=false")
         print("Unaccounted provider response: " + (
             "YES" if report.get("unaccounted_provider_response") else "NO"))
     else:

@@ -1,6 +1,6 @@
 # NovelTranslator
 
-A local multi-novel CJK-to-English webnovel translation and publication pipeline. Command Code GOAT V4.1 Flash is the default; direct DeepSeek V4 Pro requires explicit provider/model selection. Legacy V4 Flash remains recovery-only.
+A local multi-novel CJK-to-English webnovel translation and publication pipeline. Command Code GOAT V4.1 Flash is the default; OpenCode Go V4.1 Flash and direct DeepSeek V4 Pro require explicit provider/model selection. Legacy V4 Flash remains recovery-only.
 
 The project is designed for long unattended runs while preserving glossary consistency, paid translation recovery, automatic QA, and checkpoint EPUB creation.
 
@@ -22,8 +22,11 @@ $Novel = 'example_project_b'  # Select the intended novel.
 
 Direct DeepSeek `PRODUCTION_READY` uses the explicit direct route.
 GOAT returns `BOUNDED_GOAT_READY` with both operator-selected limits, or
-`BOUNDED_ALLOWANCE_REQUIRED` otherwise. See [bounded unattended GOAT](docs/GOAT_UNATTENDED.md)
-for the one-use plan/execute commands. `CLEANUP_READY` routes
+`BOUNDED_ALLOWANCE_REQUIRED` otherwise; OpenCode Go returns the analogous
+`BOUNDED_OPENCODE_GO_READY` when selected with `--provider opencode_go`. See
+[bounded unattended GOAT](docs/GOAT_UNATTENDED.md) for the one-use plan/execute commands
+and [production provider backends](docs/PRODUCTION_PROVIDER_BACKENDS.md) for the
+OpenCode Go differences. `CLEANUP_READY` routes
 to proof-complete local pending cleanup with zero provider calls.
 `RECOVERY_READY` routes to a separate plan and explicit approval; `BLOCKED`
 requires investigation.
@@ -64,7 +67,11 @@ python chapter_review.py --novel <novel_id> --chapters 1-10 --budget-usd 0.5 --r
 
 `chapter_review.py --provider refuseless` sends the review itself to the trial provider
 instead of Command Code (same prompts, journal, budget and pause handling; priced at the
-trial provider's rates, with no peak hours), so the reviewer can be tested too.
+trial provider's rates, with no peak hours), so the reviewer can be tested too. The
+production reviewer (`chapter_review.py --provider opencode_go`), review judge
+(`review_judge.py --provider opencode_go`), glossary settler (`glossary_settle.py
+--provider opencode_go propose`) and `translate.py --provider opencode_go --repair-terms`
+use the same OpenCode Go provider identity, budget, journal and session header.
 
 AUT-1 recovery behavior, existing automatic routes, and remaining operator-controlled
 boundaries are documented in [Autonomous recovery](docs/AUTONOMOUS_RECOVERY.md).

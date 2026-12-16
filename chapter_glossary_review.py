@@ -353,7 +353,7 @@ def _numeric_combine_stats(*values: Mapping[str, Any] | None) -> dict[str, Any]:
 
 
 def _combine_stats(*values: Mapping[str, Any] | None) -> dict[str, Any]:
-    if any(value and value.get("provider") == "command_code_provider" for value in values):
+    if any(value and value.get("provider") in ("command_code_provider", "opencode_go") for value in values):
         from production_accounting import combine_goat_stats
         combined = combine_goat_stats(_numeric_combine_stats, *values)
         for value in values:

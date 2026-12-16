@@ -7,8 +7,9 @@ import os
 from pathlib import Path
 
 from production_provider_contract import (
-    PROVIDER_BACKENDS, PROVIDER_COMMAND_CODE, PROVIDER_DIRECT_DEEPSEEK,
-    COMMAND_CODE_DEEPSEEK_V41_FLASH, resolve_provider_backend,
+    PROVIDER_BACKENDS, PROVIDER_COMMAND_CODE, PROVIDER_DIRECT_DEEPSEEK, PROVIDER_OPENCODE_GO,
+    BOUNDED_PROVIDERS, COMMAND_CODE_DEEPSEEK_V41_FLASH, OPENCODE_GO_DEEPSEEK_V41_FLASH,
+    OPENCODE_GO_PRICING_VERSION, resolve_provider_backend,
 )
 from command_code_provider_transport import transport_identity
 from benchmark_longitudinal_g7b_auxiliary_policy import reasoning_by_operation
@@ -20,10 +21,18 @@ from translation_model_config import resolve_translation_model
 
 PROVIDER_ENV = "NOVELTRANSLATOR_PROVIDER_BACKEND"
 REVISION = "production-provider-runtime-v1"
+OPENCODE_GO_REVISION = "production-provider-opencode-go-v1"
 from production_goat_policy import REVISION as GOAT_POLICY_REVISION, policy_sha256 as goat_policy_sha256
+from opencode_go_provider import (
+    OPENCODE_GO_ACCOUNTING_SHA256, OPENCODE_GO_POLICY_REVISION, opencode_go_policy_sha256,
+)
 
 
 from production_provider_errors import ProductionProviderError
+
+
+def _bounded_label(provider):
+    return "GOAT" if provider == PROVIDER_COMMAND_CODE else "OpenCode Go"
 
 
 def selected_provider(selection=None):
@@ -34,12 +43,18 @@ def selected_provider(selection=None):
 
 
 def reject_unattended_goat(selection=None):
-    """The bare launcher has no GOAT send authority; use bounded execution."""
-    if selected_provider(selection) == PROVIDER_COMMAND_CODE:
+    """Bounded providers have no bare-launcher send authority; use bounded execution."""
+    provider = selected_provider(selection)
+    if provider == PROVIDER_COMMAND_CODE:
         raise ProductionProviderError(
             "BOUNDED_ALLOWANCE_REQUIRED: GOAT requires an authorized bounded run; "
             "use translate.py --plan-goat-run, or the dedicated pending recovery planner, with "
             "fingerprint, approval token and explicit send/credit-equivalent ceilings")
+    if provider == PROVIDER_OPENCODE_GO:
+        raise ProductionProviderError(
+            "BOUNDED_ALLOWANCE_REQUIRED: OpenCode Go requires an authorized bounded run; "
+            "use translate.py --provider opencode_go --model v41-flash --plan-goat-run, with "
+            "fingerprint, approval token and explicit send/allowance ceilings")
 
 
 def provider_identity(selection, model):
@@ -57,6 +72,22 @@ def provider_identity(selection, model):
                 "auxiliary_budget_policy_sha256": goat_policy_sha256(),
                 "accounting_policy_sha256": G7D_ACCOUNTING_SHA256,
                 "pricing_version": PRICING_VERSION, "provider_invoice_claimed": False,
+                "scheduler_mode": "provider_unrestricted"}
+    if provider == PROVIDER_OPENCODE_GO:
+        if config.model != "deepseek-flash":
+            raise ProductionProviderError("OpenCode Go supports only v41-flash; for Pro select --provider direct_deepseek --model pro")
+        return {**resolve_provider_backend(PROVIDER_OPENCODE_GO, wire_model=OPENCODE_GO_DEEPSEEK_V41_FLASH).identity(),
+                "revision": OPENCODE_GO_REVISION,
+                "auxiliary_completion_policy": "provider_unbounded",
+                "logical_model": config.model, "model_version": config.version,
+                "reasoning_by_operation": {operation: "low" for operation in (
+                    "translation", "state_extraction", "glossary_review", "periodic_audit",
+                    "state_json_repair", "terminology_repair")},
+                "translation_budget_policy_revision": OPENCODE_GO_POLICY_REVISION,
+                "translation_budget_policy_sha256": opencode_go_policy_sha256(),
+                "auxiliary_budget_policy_sha256": opencode_go_policy_sha256(),
+                "accounting_policy_sha256": OPENCODE_GO_ACCOUNTING_SHA256,
+                "pricing_version": OPENCODE_GO_PRICING_VERSION, "provider_invoice_claimed": False,
                 "scheduler_mode": "provider_unrestricted"}
     return {**resolve_provider_backend(provider, wire_model=config.model).identity(),
             "revision": REVISION, "logical_model": config.model,
@@ -125,8 +156,10 @@ def recovery_module(meta):
         import production_goat_saturation_recovery as recovery
     elif revision == "goat-cap-failure-recovery-v2":
         import production_goat_cap_recovery as recovery
+    elif revision == "opencode-go-cap-failure-recovery-v1":
+        import production_opencode_go_cap_recovery as recovery
     else:
-        raise ProductionProviderError("unknown GOAT recovery revision")
+        raise ProductionProviderError("unknown bounded recovery revision")
     return recovery
 
 
@@ -151,16 +184,21 @@ def pending_provider_compatibility(meta, identity):
         declared = PROVIDER_DIRECT_DEEPSEEK
     if declared != provider:
         raise ProductionProviderError("pending provider disagrees with requested provider; migration is forbidden")
-    if provider == PROVIDER_COMMAND_CODE:
+    if provider in BOUNDED_PROVIDERS:
+        label = _bounded_label(provider)
         if meta.get("translation_provider_identity") != identity:
-            raise ProductionProviderError("GOAT pending provider policy identity drift")
+            raise ProductionProviderError(f"{label} pending provider policy identity drift")
         if meta.get("translation_wire_model") != identity["wire_model"]:
-            raise ProductionProviderError("GOAT pending wire model drift")
+            raise ProductionProviderError(f"{label} pending wire model drift")
         if meta.get("translation_model") != identity["logical_model"]:
-            raise ProductionProviderError("GOAT pending logical model drift")
+            raise ProductionProviderError(f"{label} pending logical model drift")
         digest = meta.get("translation_request_sha256")
         if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
-            raise ProductionProviderError("GOAT pending lacks immutable translation request SHA")
+            raise ProductionProviderError(f"{label} pending lacks immutable translation request SHA")
+        if provider == PROVIDER_OPENCODE_GO and meta.get("translation_recovery_used") is True:
+            if meta.get("opencode_go_reasoning_saturation_recovery_used") is not True:
+                raise ProductionProviderError("OpenCode Go pending recovery provenance flag mismatch")
+            recovery_module(meta).validate_provenance(meta)
     return {"pending_provider": declared, "effective_provider": provider,
             "provider_compatible": True}
 
@@ -171,13 +209,14 @@ def inspect_pending_provider(pending_dir, identity, *, ignored_pending_chapters=
         if path.stem.isdigit() and int(path.stem) not in ignored_pending_chapters:
             meta = json.loads(path.read_text(encoding="utf-8"))
             compatibility = pending_provider_compatibility(meta, identity)
-            if identity["provider"] == PROVIDER_COMMAND_CODE:
+            if identity["provider"] in BOUNDED_PROVIDERS:
+                label = _bounded_label(identity["provider"])
                 pending_identity = meta.get("translation_provider_identity")
                 from production_paid_request_journal import _validate_common_record
                 project_root = Path(pending_dir).resolve().parent.parent
                 journal = project_root / "data/provider_request_journal" / (path.stem + ".chapter_translation.json")
                 if not journal.is_file():
-                    raise ProductionProviderError("GOAT pending lacks original paid translation journal")
+                    raise ProductionProviderError(f"{label} pending lacks original paid translation journal")
                 record = _validate_common_record(json.loads(journal.read_text(encoding="utf-8")), path=journal)
                 from novel_project import load_novel_config, NovelProject
                 from chapter_library import index_chapter_library
@@ -189,22 +228,30 @@ def inspect_pending_provider(pending_dir, identity, *, ignored_pending_chapters=
                 if (record.get("novel_id") != config.id or record.get("profile_id") != config.profile
                     or not isinstance(source, str)
                     or record.get("source_sha256") != hashlib.sha256(source.encode("utf-8")).hexdigest()):
-                    raise ProductionProviderError("GOAT pending journal novel/profile/source provenance mismatch")
+                    raise ProductionProviderError(f"{label} pending journal novel/profile/source provenance mismatch")
                 if (record.get("status") != "response_recorded"
-                    or record.get("provider") != PROVIDER_COMMAND_CODE
+                    or record.get("provider") != identity["provider"]
                     or record.get("model") != identity["wire_model"]
                     or record.get("provider_policy") != pending_identity
                     or record.get("chapter") != int(path.stem)
                     or record.get("operation_kind") != "chapter_translation"
                     or record.get("wire_request_sha256") != meta["translation_request_sha256"]):
-                    raise ProductionProviderError("GOAT pending translation journal provenance mismatch")
-            if meta.get("goat_reasoning_saturation_recovery_used") is True:
+                    raise ProductionProviderError(f"{label} pending translation journal provenance mismatch")
+            if meta.get("goat_reasoning_saturation_recovery_used") is True or meta.get("opencode_go_reasoning_saturation_recovery_used") is True:
                 from production_translation_recovery_prefix import load_recorded_recovery_prefix
                 prefix_meta = dict(meta, stage="translation_recovery_recorded")
                 # QA repairs may alter pending text; the original paid chain is still proven.
                 load_recorded_recovery_prefix(path, prefix_meta, verify_text=False)
             records.append(compatibility)
     return records
+
+
+def bounded_provenance(identity, request_sha256):
+    return {"translation_provider": identity["provider"],
+            "translation_provider_identity": copy.deepcopy(identity),
+            "translation_provider_base_url": identity["base_url"],
+            "translation_wire_model": identity["wire_model"],
+            "translation_request_sha256": request_sha256}
 
 
 def goat_provenance(identity, request_sha256):
@@ -217,15 +264,16 @@ def goat_provenance(identity, request_sha256):
 
 def authorization_provider(selection, model, max_cost_usd, max_credit_equivalent_usd):
     identity = provider_identity(selection, model)
-    if identity["provider"] == PROVIDER_COMMAND_CODE:
+    if identity["provider"] in BOUNDED_PROVIDERS:
+        label = _bounded_label(identity["provider"])
         if max_credit_equivalent_usd is None:
-            raise ProductionProviderError("GOAT authorization requires explicit max_credit_equivalent_usd")
+            raise ProductionProviderError(f"{label} authorization requires explicit max_credit_equivalent_usd")
         if max_cost_usd is not None:
-            raise ProductionProviderError("GOAT authorization forbids direct max_cost_usd units")
+            raise ProductionProviderError(f"{label} authorization forbids direct max_cost_usd units")
         if (isinstance(max_credit_equivalent_usd, bool)
             or not isinstance(max_credit_equivalent_usd, (int, float))
             or not math.isfinite(max_credit_equivalent_usd) or max_credit_equivalent_usd <= 0):
-            raise ProductionProviderError("GOAT credit-equivalent ceiling must be finite and positive")
+            raise ProductionProviderError(f"{label} credit-equivalent ceiling must be finite and positive")
         ceiling = max_credit_equivalent_usd
     else:
         if max_credit_equivalent_usd is not None:
@@ -238,24 +286,37 @@ def canonical_pending_provenance(meta, *, approved_identity=None):
     """Canonical model/provider record for partial commit and cleanup proofs."""
     from translation_model_config import pending_translation_model_record
     record = pending_translation_model_record(meta["translation_model"])
-    if meta.get("translation_provider") == PROVIDER_COMMAND_CODE:
+    if meta.get("translation_provider") in BOUNDED_PROVIDERS:
         recorded = meta.get("translation_provider_identity")
+        provider = meta["translation_provider"]
         # Canonical provenance is historical description, not send permission.
         # The production launcher still refuses this identity outside migration.
-        identity = approved_identity or (recorded if recorded == historical_capped_goat_provider_identity()
-            else provider_identity(PROVIDER_COMMAND_CODE, meta["translation_model"]))
+        if provider == PROVIDER_COMMAND_CODE:
+            identity = approved_identity or (recorded if recorded == historical_capped_goat_provider_identity()
+                else provider_identity(PROVIDER_COMMAND_CODE, meta["translation_model"]))
+        else:
+            identity = approved_identity or provider_identity(provider, meta["translation_model"])
         pending_provider_compatibility(meta, identity)
         identity = meta["translation_provider_identity"]
-        record.update(goat_provenance(identity, meta["translation_request_sha256"]))
+        record.update(bounded_provenance(identity, meta["translation_request_sha256"]))
         record.update(translation_max_tokens=identity["translation_completion_tokens"],
                       translation_thinking=identity["reasoning_effort"],
                       translation_pricing_version=identity["pricing_version"])
-        from production_goat_state_policy_migration import MARKER
-        if MARKER in meta:
-            record[MARKER] = copy.deepcopy(meta[MARKER])
-        if meta.get("goat_reasoning_saturation_recovery_used") is True:
+        if provider == PROVIDER_COMMAND_CODE:
+            from production_goat_state_policy_migration import MARKER
+            if MARKER in meta:
+                record[MARKER] = copy.deepcopy(meta[MARKER])
+            if meta.get("goat_reasoning_saturation_recovery_used") is True:
+                recovery_module(meta).validate_provenance(meta)
+                keys = ("goat_reasoning_saturation_recovery_used", "translation_recovery_used",
+                    "initial_translation_operation_id", "recovery_translation_operation_id",
+                    "translation_recovery_policy_revision", "translation_recovery_policy_sha256",
+                    "translation_recovery_strategy", "translation_recovery_max_tokens")
+                record.update({key: copy.deepcopy(value) for key, value in meta.items()
+                               if key in keys or key in ("production_policy_revision", "production_policy_sha256", "cap_failure_shape", "reasoning_effort") or key.startswith(("initial_", "recovery_"))})
+        elif meta.get("opencode_go_reasoning_saturation_recovery_used") is True:
             recovery_module(meta).validate_provenance(meta)
-            keys = ("goat_reasoning_saturation_recovery_used", "translation_recovery_used",
+            keys = ("opencode_go_reasoning_saturation_recovery_used", "translation_recovery_used",
                 "initial_translation_operation_id", "recovery_translation_operation_id",
                 "translation_recovery_policy_revision", "translation_recovery_policy_sha256",
                 "translation_recovery_strategy", "translation_recovery_max_tokens")
@@ -268,6 +329,8 @@ def canonical_pending_provenance(meta, *, approved_identity=None):
 
 def install_goat_provenance(core_module, config, pending_dir, identity):
     from translation_model_config import pending_translation_model_record
+    provider = identity["provider"]
+    label = _bounded_label(provider)
     root = Path(pending_dir).resolve()
     qa_root = root.parent / "qa"
     original_text = core_module.atomic_write_text
@@ -288,8 +351,8 @@ def install_goat_provenance(core_module, config, pending_dir, identity):
                 if int(candidate.stem) in generated and "translation_provider" not in data:
                     digest = data.get("translation_stats", {}).get("request_sha256")
                     if not digest:
-                        raise ProductionProviderError("new GOAT pending lacks translation transport proof")
-                    data = {**data, **pending_translation_model_record(config.model), **goat_provenance(identity, digest)}
+                        raise ProductionProviderError(f"new {label} pending lacks translation transport proof")
+                    data = {**data, **pending_translation_model_record(config.model), **bounded_provenance(identity, digest)}
                     data.update(translation_max_tokens=identity["translation_completion_tokens"],
                                 translation_thinking=identity["reasoning_effort"],
                                 translation_pricing_version=identity["pricing_version"])
@@ -297,7 +360,7 @@ def install_goat_provenance(core_module, config, pending_dir, identity):
             elif parent == qa_root:
                 pending = root / candidate.name
                 if not pending.is_file():
-                    raise ProductionProviderError("new GOAT committed QA requires pending provenance")
+                    raise ProductionProviderError(f"new {label} committed QA requires pending provenance")
                 meta = json.loads(pending.read_text(encoding="utf-8"))
                 pending_provider_compatibility(meta, identity)
                 data = {**data, **canonical_pending_provenance(meta, approved_identity=identity)}
@@ -305,6 +368,6 @@ def install_goat_provenance(core_module, config, pending_dir, identity):
 
     core_module.atomic_write_text = write_text
     core_module.atomic_write_json = write_json
-    return {"mode": "goat_provider_provenance", "model": config.model,
-            "qa_root": qa_root, "excluded_chapters": set(),
+    return {"mode": "goat_provider_provenance" if provider == PROVIDER_COMMAND_CODE else "opencode_go_provider_provenance",
+            "model": config.model, "qa_root": qa_root, "excluded_chapters": set(),
             "generated_chapters": generated, "original_atomic_write_json": original_json}

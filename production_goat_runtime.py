@@ -24,7 +24,7 @@ from benchmark_longitudinal_g7j_reasoning_budget import (
     reasoning_usage_diagnostics,
 )
 from production_goat_policy import (translation_completion_budget, classify_translation_response,
-    classify_auxiliary_response, WIRE_POLICY_REVISION)
+    classify_auxiliary_response, WIRE_POLICY_REVISION, bind_auxiliary_checkpoint)
 from benchmark_longitudinal_g7d_accounting_policy import pricing_snapshot
 from benchmark_longitudinal_provider import build_provider_request_identity
 from command_code_provider_transport import (
@@ -37,8 +37,52 @@ from production_paid_request_journal import (
     load_matching_journal, _updated_record, _sha256_json, inspect_paid_request_journals,
 )
 from production_provider_runtime import provider_identity
-from production_provider_contract import PROVIDER_COMMAND_CODE, COMMAND_CODE_DEEPSEEK_V41_FLASH
+from production_provider_contract import (
+    PROVIDER_COMMAND_CODE, PROVIDER_OPENCODE_GO, BOUNDED_PROVIDERS,
+    COMMAND_CODE_DEEPSEEK_V41_FLASH, OPENCODE_GO_DEEPSEEK_V41_FLASH,
+)
+from opencode_go_provider import (
+    OPENCODE_GO_REASONING_CAPABILITY, OPENCODE_GO_WIRE_POLICY_REVISION,
+    accept_opencode_go_response, account_opencode_go_usage,
+    bind_opencode_go_auxiliary_checkpoint, build_opencode_go_request_identity,
+    normalize_opencode_go_response, opencode_go_completion_exposure,
+    opencode_go_pricing_snapshot, opencode_go_session_id,
+    opencode_go_translation_completion_budget, send_opencode_go_request_once,
+)
 from provider_retry_policy import DefiniteProviderFailure, send_with_retries
+
+
+def _provider_label(provider):
+    return "GOAT" if provider == PROVIDER_COMMAND_CODE else "OpenCode Go"
+
+
+def _bounded_pricing_snapshot(provider, model_id, moment):
+    if provider == PROVIDER_COMMAND_CODE:
+        if model_id != COMMAND_CODE_DEEPSEEK_V41_FLASH:
+            raise ValueError("unexpected GOAT wire model for pricing")
+        return pricing_snapshot(model_id, moment)
+    if provider == PROVIDER_OPENCODE_GO:
+        if model_id != OPENCODE_GO_DEEPSEEK_V41_FLASH:
+            raise ValueError("unexpected OpenCode Go wire model for pricing")
+        return opencode_go_pricing_snapshot(moment)
+    raise ValueError("unknown bounded provider")
+
+
+def _bounded_completion_exposure(provider, request, *, prompt_upper):
+    if provider == PROVIDER_COMMAND_CODE:
+        from production_goat_auxiliary_policy import completion_exposure
+        return completion_exposure(request, prompt_upper=prompt_upper)
+    if provider == PROVIDER_OPENCODE_GO:
+        return opencode_go_completion_exposure(request, prompt_upper=prompt_upper)
+    raise ValueError("unknown bounded provider")
+
+
+def _bounded_request_identity(provider, *, request_body):
+    if provider == PROVIDER_COMMAND_CODE:
+        return build_provider_request_identity(request_body=request_body)
+    if provider == PROVIDER_OPENCODE_GO:
+        return build_opencode_go_request_identity(request_body=request_body)
+    raise ValueError("unknown bounded provider")
 
 # PR140 domain operations retain their fixed domain-owned journal paths.
 # A periodic audit's chunks are independent requests; this many go out at once (1: one by one).
@@ -111,15 +155,18 @@ class GoatProviderStop(GoatRuntimeError):
         self.reason = reason
 
 
-def normalize_production_request(logical, kwargs):
+def normalize_production_request(logical, kwargs, provider=PROVIDER_COMMAND_CODE):
+    label = _provider_label(provider)
+    if provider not in BOUNDED_PROVIDERS:
+        raise GoatRuntimeError("unknown bounded provider")
     request = copy.deepcopy(kwargs)
     if request.get("model") != "deepseek-flash":
-        raise GoatRuntimeError("GOAT legacy request logical model drift")
+        raise GoatRuntimeError(f"{label} legacy request logical model drift")
     # Engine logical selection stays independent from the transport wire model.
     if logical == "translation" and (set(request) != {"model", "messages", "max_tokens", "extra_body"}
             or type(request.get("max_tokens")) is not int or request["max_tokens"] != 12000
             or request.get("extra_body") != {"thinking": {"type": "disabled"}}):
-        raise GoatRuntimeError("GOAT translation requires exact reviewed legacy baseline")
+        raise GoatRuntimeError(f"{label} translation requires exact reviewed legacy baseline")
     from production_goat_auxiliary_policy import domain_intents
     from benchmark_longitudinal_capability_results import verified_reasoning_capability
     from benchmark_longitudinal_provider import build_provider_request
@@ -131,15 +178,23 @@ def normalize_production_request(logical, kwargs):
         or type(ceiling) is not int
         or (batch_ceiling is not None and ceiling != batch_ceiling)
         or (logical != "translation" and batch_ceiling is None and ceiling not in domain_intents(logical))):
-        raise GoatRuntimeError("GOAT caller controls differ from domain request intent")
-    wire = build_provider_request(model=COMMAND_CODE_DEEPSEEK_V41_FLASH,
+        raise GoatRuntimeError(f"{label} caller controls differ from domain request intent")
+    if provider == PROVIDER_COMMAND_CODE:
+        wire_model = COMMAND_CODE_DEEPSEEK_V41_FLASH
+        capability = verified_reasoning_capability(COMMAND_CODE_DEEPSEEK_V41_FLASH)
+        translation_budget = translation_completion_budget
+    else:
+        wire_model = OPENCODE_GO_DEEPSEEK_V41_FLASH
+        capability = OPENCODE_GO_REASONING_CAPABILITY
+        translation_budget = opencode_go_translation_completion_budget
+    wire = build_provider_request(model=wire_model,
         messages=request.pop("messages", None), max_output_tokens=(
-            translation_completion_budget(logical_operation=logical, requested_tokens=ceiling,
+            translation_budget(logical_operation=logical, requested_tokens=ceiling,
                 reasoning_effort="low") if logical == "translation" else ceiling),
-        reasoning_capability=verified_reasoning_capability(COMMAND_CODE_DEEPSEEK_V41_FLASH),
+        reasoning_capability=capability,
         reasoning_level="low", request_extras={key: value for key, value in request.items() if key != "model"})
     if logical != "translation" and batch_ceiling is None:
-        # Domain output intent is validated above, never a physical GOAT ceiling.
+        # Domain output intent is validated above, never a physical provider ceiling.
         wire.pop("max_completion_tokens")
     return wire
 
@@ -184,13 +239,17 @@ class GoatBudget:
     """
     WAIT_SLICE_SECONDS = 5.0  # A wait re-checks at least this often (a blocked budget does not notify).
 
-    def __init__(self, max_api_calls, max_credit_equivalent_usd):
+    def __init__(self, max_api_calls, max_credit_equivalent_usd, *, provider=PROVIDER_COMMAND_CODE):
+        if provider not in BOUNDED_PROVIDERS:
+            raise GoatRuntimeError("unknown bounded budget provider")
+        label = _provider_label(provider)
         if type(max_api_calls) is not int or max_api_calls < 1:
-            raise GoatRuntimeError("GOAT physical-send ceiling must be positive")
+            raise GoatRuntimeError(f"{label} physical-send ceiling must be positive")
         if (isinstance(max_credit_equivalent_usd, bool)
             or not isinstance(max_credit_equivalent_usd, (int, float))
             or not math.isfinite(max_credit_equivalent_usd) or max_credit_equivalent_usd <= 0):
-            raise GoatRuntimeError("GOAT credit-equivalent ceiling must be finite and positive")
+            raise GoatRuntimeError(f"{label} credit-equivalent ceiling must be finite and positive")
+        self.provider = provider
         self.max_api_calls = max_api_calls
         self.max_cost_usd = float(max_credit_equivalent_usd)
         self.api_calls = 0
@@ -210,10 +269,11 @@ class GoatBudget:
 
     def request_bound(self, request, started):
         """The conservative credit-equivalent a request may cost, or None without a reviewed bound."""
-        rates = pricing_snapshot(COMMAND_CODE_DEEPSEEK_V41_FLASH, started)
+        wire_model = (COMMAND_CODE_DEEPSEEK_V41_FLASH if self.provider == PROVIDER_COMMAND_CODE
+                      else OPENCODE_GO_DEEPSEEK_V41_FLASH)
+        rates = _bounded_pricing_snapshot(self.provider, wire_model, started)
         prompt_upper = len(json.dumps(request, ensure_ascii=False).encode("utf-8")) + 8192
-        from production_goat_auxiliary_policy import completion_exposure
-        exposure = completion_exposure(request, prompt_upper=prompt_upper)
+        exposure = _bounded_completion_exposure(self.provider, request, prompt_upper=prompt_upper)
         bound = (exposure["prompt_upper"] * rates["cache_miss_rate_per_million"]
                  + exposure["completion_upper"] * rates["output_rate_per_million"]) / 1_000_000
         return {**exposure, "credit_equivalent_upper": bound}
@@ -273,19 +333,20 @@ class GoatBudget:
 
     @contextmanager
     def authorize(self, request, started):
+        label = _provider_label(self.provider)
         try:
             exposure = self.request_bound(request, started)
         except ValueError as exc:
             self.pre_send_refusals.append({"kind": "authoritative_hard_bound_missing_or_invalid"})
-            raise GoatRuntimeError("GOAT uncapped authorization needs architecture review: no reviewed hard bound") from exc
+            raise GoatRuntimeError(f"{label} uncapped authorization needs architecture review: no reviewed hard bound") from exc
         bound = exposure["credit_equivalent_upper"]
         with self._lock:
             if self._room_held_elsewhere(bound):
-                raise GoatRoomHeld("GOAT budget room is held by requests in flight; waiting for them")
+                raise GoatRoomHeld(f"{label} budget room is held by requests in flight; waiting for them")
             if (self.blocked or self.api_calls + len(self._open) >= self.max_api_calls
                     or not self._fits(bound)):
                 self.pre_send_refusals.append({"kind": "deterministic_local_budget_refusal"})
-                raise GoatAllowanceExhausted("GOAT invocation send/credit-equivalent ceiling refuses request")
+                raise GoatAllowanceExhausted(f"{label} invocation send/credit-equivalent ceiling refuses request")
             reservation = {"exposure": exposure, "record": None, "open": True,
                            "owner": threading.get_ident(), "in_flight": True}
             self._open.append(reservation)
@@ -346,22 +407,27 @@ class GoatBudget:
             record.update({"status": "success", "stats": copy.deepcopy(stats)})
             self._release(reservation)
             exposure = record["authorization_exposure"]
+            label = _provider_label(self.provider)
             if (stats["prompt_tokens"] > exposure["prompt_upper"]
                 or stats["completion_tokens"] > exposure["completion_upper"]
                 or stats["cost_usd"] > exposure["credit_equivalent_upper"] + 1e-12):
                 self.blocked = True
-                raise GoatRuntimeError("GOAT usage exceeded authorized conservative exposure; architecture review required")
+                raise GoatRuntimeError(f"{label} usage exceeded authorized conservative exposure; architecture review required")
             if self.actual_cost_usd > self.max_cost_usd + 1e-12:
                 self.blocked = True
-                raise GoatRuntimeError("GOAT accepted usage exceeded credit-equivalent allowance")
+                raise GoatRuntimeError(f"{label} accepted usage exceeded credit-equivalent allowance")
 
 
-def install_goat_runtime(module, *, provider_client, budget=None, clock=None, batch_context=None):
+def install_goat_runtime(module, *, provider_client, budget=None, clock=None, batch_context=None,
+                         provider=PROVIDER_COMMAND_CODE):
     """Install after provider-neutral initialization; client explicitly supplied."""
+    if provider not in BOUNDED_PROVIDERS:
+        raise GoatRuntimeError("unknown bounded runtime provider")
+    label = _provider_label(provider)
     if not module._RUNTIME_INITIALIZED:
         raise GoatRuntimeError("provider-neutral state must initialize first")
     if hasattr(module, "_production_goat_runtime"):
-        raise GoatRuntimeError("GOAT runtime already installed")
+        raise GoatRuntimeError(f"{label} runtime already installed")
     if batch_context is not None:
         # No flags, environment, module attributes, duck-typed authorizers or
         # executable entrypoints activate B2B2. Its sole context always refuses.
@@ -369,8 +435,45 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
         if type(batch_context) is not BatchNoSendContext:
             raise GoatRuntimeError("explicit exact B2B2 NO_SEND context required")
         batch_context.validate_runtime_locked(module)
-    identity = provider_identity(PROVIDER_COMMAND_CODE, module.MODEL)
+    if budget is not None and getattr(budget, "provider", PROVIDER_COMMAND_CODE) != provider:
+        raise GoatRuntimeError(f"{label} runtime received a budget for another provider")
+    identity = provider_identity(provider, module.MODEL)
+    wire_policy_revision = (WIRE_POLICY_REVISION if provider == PROVIDER_COMMAND_CODE
+                            else OPENCODE_GO_WIRE_POLICY_REVISION)
+    if provider == PROVIDER_COMMAND_CODE:
+        import production_goat_cap_recovery as cap_recovery
+        import production_goat_glossary_review_recovery as glossary_recovery
+    else:
+        import production_opencode_go_cap_recovery as cap_recovery
+        import production_opencode_go_glossary_review_recovery as glossary_recovery
     clock = clock or (lambda: datetime.now(timezone.utc))
+
+    def normalize_request(logical, kwargs):
+        if provider == PROVIDER_COMMAND_CODE:
+            return normalize_production_request(logical, kwargs)
+        return normalize_production_request(logical, kwargs, provider=provider)
+
+    def request_identity_for_wire(wire):
+        return _bounded_request_identity(provider, request_body=wire)
+
+    def accept_response(transport, normalized):
+        if provider == PROVIDER_COMMAND_CODE:
+            return accept_command_code_response(transport, normalized)
+        return accept_opencode_go_response(transport, normalized)
+
+    def account_usage(model_id, usage, request_started_utc):
+        if provider == PROVIDER_COMMAND_CODE:
+            return account_command_code_usage(model_id, usage, request_started_utc)
+        return account_opencode_go_usage(model_id, usage, request_started_utc)
+
+    def normalize_response(raw, *, request_identity):
+        if provider == PROVIDER_COMMAND_CODE:
+            return normalize_provider_response(raw, request_identity=request_identity)
+        return normalize_opencode_go_response(raw, request_identity=request_identity)
+
+    def recorded_pricing_snapshot(moment):
+        return _bounded_pricing_snapshot(provider, identity["wire_model"], moment)
+
     if budget is not None:
         # Overlapping batches and audit chunks send from several threads: a request that fits
         # only once the others settle waits for them, and every wait is logged.
@@ -410,7 +513,7 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
             return raw
         project = load_novel_project(module.ACTIVE_NOVEL_CONFIG.id, repo_root=root.parent.parent)
         if (project.data_dir / "provider_request_journal").absolute() != journal_root:
-            raise GoatRuntimeError("GOAT ambiguity inventory novel path mismatch")
+            raise GoatRuntimeError(f"{label} ambiguity inventory novel path mismatch")
         return effective_paid_request_inventory(project, inventory=raw)
     stack = []
     review_request_scope = []
@@ -431,13 +534,11 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
         from production_goat_state_policy_migration import KIND as STATE_MIGRATION
         if kind == STATE_MIGRATION:
             return "state_extraction"
-        from production_goat_cap_recovery import KIND
-        if kind == KIND:
+        if kind == cap_recovery.KIND:
             return "translation"
         if kind in DIRECT_LEGACY_OPERATION_MAP:
             return DIRECT_LEGACY_OPERATION_MAP[kind]
-        from production_goat_glossary_review_recovery import KIND as REVIEW_RECOVERY
-        if kind == REVIEW_RECOVERY:
+        if kind == glossary_recovery.KIND:
             return "glossary_review"
         if kind in DOMAIN_OPERATIONS:
             return DOMAIN_OPERATIONS[kind]
@@ -445,11 +546,11 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
             return kind
         if kind in context_operations:
             return context_operations[kind]
-        raise GoatRuntimeError("unmapped GOAT physical operation: " + str(kind))
+        raise GoatRuntimeError(f"unmapped {label} physical operation: " + str(kind))
 
     def journal_identity(kind, chapter, source, kwargs, *, translation_text=""):
         logical = operation_for(kind)
-        wire = normalize_production_request(logical, kwargs)
+        wire = normalize_request(logical, kwargs)
         from production_uncertain_request_disposition import KIND as NO_RECORD_STATE, journal_identity as disposition_identity
         if kind == NO_RECORD_STATE:
             proof = getattr(module, "_goat_uncertain_state_proof", None)
@@ -475,42 +576,40 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
                 raise GoatRuntimeError("state migration requires exact scoped planner proof")
             return migration_identity(proof, wire)
         result = request_identity(operation_kind=kind, novel_id=module.ACTIVE_NOVEL_CONFIG.id,
-            chapter=chapter, provider=PROVIDER_COMMAND_CODE, model=identity["wire_model"],
+            chapter=chapter, provider=provider, model=identity["wire_model"],
             profile_id=module.ACTIVE_PROFILE.id,
             source_sha256=hashlib.sha256(source.encode("utf-8")).hexdigest(),
             translation_sha256=hashlib.sha256(translation_text.encode("utf-8")).hexdigest() if translation_text else "",
             request_payload={"wire_request": wire, "provider_policy": identity})
-        from production_goat_cap_recovery import KIND, recovery_binding
-        if kind == KIND:
+        if kind == cap_recovery.KIND:
             initial_binding = journal_identity("chapter_translation", chapter, source, kwargs)
             record = load_matching_journal(paid_request_journal_path(module.PAID_REQUEST_JOURNAL_DIR,
                 "chapter_translation", chapter), initial_binding)
-            if translation_text != recovery_binding(record, wire):
-                raise GoatRuntimeError("GOAT recovery binding lacks exact initial response proof")
+            if translation_text != cap_recovery.recovery_binding(record, wire):
+                raise GoatRuntimeError(f"{label} recovery binding lacks exact initial response proof")
             result["reasoning_saturation_recovery"] = json.loads(translation_text)
             result["recovery_controls"] = {key: wire[key] for key in ("model", "reasoning_effort", "max_completion_tokens")}
             inspection = effective_inventory()
             if inspection["errors"] or inspection["uncertain"]:
-                raise GoatRuntimeError("GOAT recovery blocked by ambiguous journal state")
+                raise GoatRuntimeError(f"{label} recovery blocked by ambiguous journal state")
         result["provider_policy"] = copy.deepcopy(identity)
-        result["wire_request_sha256"] = build_provider_request_identity(request_body=wire).request_sha256
+        result["wire_request_sha256"] = request_identity_for_wire(wire).request_sha256
         return result
 
     def journaled(kind, chapter, source, kwargs, *, translation_text="", journal_path=None,
                   original_review=False, recovery_proof=None, outer_binding=None, replay_only=False):
         logical = operation_for(kind)
-        wire = normalize_production_request(logical, kwargs)
-        transport = build_provider_request_identity(request_body=wire)
+        wire = normalize_request(logical, kwargs)
+        transport = request_identity_for_wire(wire)
         binding = journal_identity(kind, chapter, source, kwargs, translation_text=translation_text)
-        from production_goat_glossary_review_recovery import KIND as REVIEW_KIND
+        REVIEW_KIND = glossary_recovery.KIND
         if kind == REVIEW_KIND and (recovery_proof is None
                 or review_recovery_authorization.get(chapter) != recovery_proof):
             raise GoatRuntimeError("glossary recovery requires exact scoped original authorization")
         if recovery_proof is not None:
             if kind != REVIEW_KIND:
                 raise GoatRuntimeError("glossary proof cannot authorize another operation")
-            from production_goat_glossary_review_recovery import journal_identity as review_identity
-            binding = review_identity(kind=kind, novel_id=module.ACTIVE_NOVEL_CONFIG.id,
+            binding = glossary_recovery.journal_identity(kind=kind, novel_id=module.ACTIVE_NOVEL_CONFIG.id,
                 chapter=chapter, profile_id=module.ACTIVE_PROFILE.id,
                 source_sha256=hashlib.sha256(source.encode("utf-8")).hexdigest(), wire=wire,
                 proof=recovery_proof)
@@ -534,8 +633,8 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
 
         def prepare():
             if provider_client is None:
-                raise GoatRuntimeError("GOAT transport scope is closed")
-            # Manual pause still applies; GOAT does not inherit direct peak gates.
+                raise GoatRuntimeError(f"{label} transport scope is closed")
+            # Manual pause still applies; bounded providers do not inherit direct peak gates.
             module.wait_for_api_permission()
             value = {"request_started_utc": clock().astimezone(timezone.utc).isoformat()}
             attempt.update(value)
@@ -547,6 +646,11 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
             def send_once():
                 if budget is not None:
                     budget.begin(transport.request_sha256)
+                if provider == PROVIDER_OPENCODE_GO:
+                    novel_id = getattr(module.ACTIVE_NOVEL_CONFIG, "id", "ming_novel")
+                    return send_opencode_go_request_once(
+                        provider_client, copy.deepcopy(wire),
+                        session_id=opencode_go_session_id(novel_id, chapter))
                 return provider_client.chat.completions.create(**copy.deepcopy(wire))
             def log_retry(entry):
                 module.log_event("provider_retry", chapter=chapter, operation_kind=kind, **entry)
@@ -561,7 +665,7 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
                     raise
                 if budget is not None:
                     budget.blocked = True
-                raise GoatRuntimeError("GOAT transport outcome uncertain; automatic reissue forbidden") from None
+                raise GoatRuntimeError(f"{label} transport outcome uncertain; automatic reissue forbidden") from None
 
         @contextmanager
         def authorize():
@@ -582,7 +686,7 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
                 (phase == "post_state" and logical == "state_extraction")):
                 raise GoatRuntimeError("state migration scope forbids this physical operation")
             if budget is None:
-                raise GoatRuntimeError("GOAT physical send requires explicit credit/send authorization")
+                raise GoatRuntimeError(f"{label} physical send requires explicit credit/send authorization")
             else:
                 with budget.authorize(wire, attempt["request_started_utc"]):
                     if uncertain_phase:
@@ -633,13 +737,13 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
             raw = recorded["raw_response"]
             if logical in BATCH_AUXILIARY_CEILINGS:
                 raw = _empty_content_as_text(raw)
-            normalized = normalize_provider_response(raw, request_identity=transport)
-            accepted = accept_command_code_response(transport, normalized)
-            stats = account_command_code_usage(identity["wire_model"], accepted.usage, recorded["request_started_utc"])
+            normalized = normalize_response(raw, request_identity=transport)
+            accepted = accept_response(transport, normalized)
+            stats = account_usage(identity["wire_model"], accepted.usage, recorded["request_started_utc"])
             stats.update(reasoning_usage_diagnostics(completion_tokens=accepted.usage.completion_tokens,
                 reasoning_tokens=accepted.usage.reasoning_tokens,
                 reasoning_tokens_exposed=accepted.usage.reasoning_tokens_exposed))
-            stats.update({"provider": PROVIDER_COMMAND_CODE, "accounting": identity["accounting"], "provider_invoice_claimed": False,
+            stats.update({"provider": provider, "accounting": identity["accounting"], "provider_invoice_claimed": False,
                           "request_sha256": transport.request_sha256, "pricing_unit": identity["pricing_unit"]})
             envelope = {**recorded, "content": accepted.content, "finish_reason": accepted.finish_reason,
                         "stats": stats, "provider_response_model": accepted.response_model,
@@ -650,11 +754,11 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
             legacy_stats = {key: value for key, value in stats.items() if key not in
                             {"provider", "reasoning_tokens", "reasoning_tokens_exposed", "visible_completion_tokens"}}
             if "stats" in recorded and recorded["stats"] not in (stats, legacy_stats):
-                raise GoatRuntimeError("GOAT durable accounting replay drift")
+                raise GoatRuntimeError(f"{label} durable accounting replay drift")
             for field in ("content", "finish_reason", "provider_response_model", "provider_response_id",
                           "request_sha256", "provider_identity"):
                 if field in recorded and recorded[field] != envelope[field]:
-                    raise GoatRuntimeError("GOAT durable response envelope replay drift: " + field)
+                    raise GoatRuntimeError(f"{label} durable response envelope replay drift: " + field)
             if recorded.get("stats") != stats:
                 # Raw response already durable; enrich without altering paid identity.
                 record = load_matching_journal(path, binding)
@@ -669,13 +773,12 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
                 diagnostic = classify_translation_response(content=accepted.content,
                     finish_reason=accepted.finish_reason, completion_tokens=stats["completion_tokens"],
                     max_completion_tokens=wire["max_completion_tokens"])
-                from production_goat_cap_recovery import eligible_envelope
-                if diagnostic["status"] != "ok" and not eligible_envelope(envelope, wire, kind=kind):
-                    raise GoatResponseRejected("GOAT translation response rejected: " + diagnostic["status"])
+                if diagnostic["status"] != "ok" and not cap_recovery.eligible_envelope(envelope, wire, kind=kind):
+                    raise GoatResponseRejected(f"{label} translation response rejected: " + diagnostic["status"])
                 if diagnostic["status"] != "ok":
                     inspection = effective_inventory()
                     if inspection["errors"] or inspection["uncertain"]:
-                        raise GoatRuntimeError("GOAT saturation blocked by ambiguous journal state")
+                        raise GoatRuntimeError(f"{label} saturation blocked by ambiguous journal state")
                     # Accounted evidence only: the controller must recover before pending/QA.
                     return {**result, "response": envelope}
                 translation_requests[chapter] = transport.request_sha256
@@ -683,11 +786,10 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
                 diagnostic = classify_auxiliary_response(logical_operation=logical, content=accepted.content,
                     finish_reason=accepted.finish_reason, completion_tokens=stats["completion_tokens"],
                     reasoning_tokens=stats.get("reasoning_tokens"))
-                from production_goat_glossary_review_recovery import eligible_envelope as eligible_review
-                if diagnostic["fail_closed"] and original_review and eligible_review(envelope, wire, original=True):
+                if diagnostic["fail_closed"] and original_review and glossary_recovery.eligible_envelope(envelope, wire, original=True):
                     inspection = effective_inventory()
                     if inspection["errors"] or inspection["uncertain"]:
-                        raise GoatRuntimeError("GOAT glossary recovery blocked by ambiguous journals")
+                        raise GoatRuntimeError(f"{label} glossary recovery blocked by ambiguous journals")
                     return {**result, "response": envelope}
                 audit_split = (logical == "periodic_audit" and outer_binding is not None
                     and outer_binding["kind"] == "audit" and accepted.finish_reason == "length")
@@ -699,9 +801,9 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
                 from production_uncertain_request_disposition import KIND as NO_RECORD_STATE
                 uncertain_controller = kind == NO_RECORD_STATE and getattr(module, "_goat_uncertain_state_proof", None)
                 if diagnostic["fail_closed"] and not audit_split and not state_controller and not terminal_controller and not uncertain_controller:
-                    raise GoatResponseRejected("GOAT auxiliary response rejected: " + diagnostic["status"])
+                    raise GoatResponseRejected(f"{label} auxiliary response rejected: " + diagnostic["status"])
             return {**result, "response": envelope,
-                "wire_completion_policy": ({"revision": WIRE_POLICY_REVISION,
+                "wire_completion_policy": ({"revision": wire_policy_revision,
                     "auxiliary_completion_policy": "provider_unbounded", "auxiliary_completion_tokens": None}
                     if logical != "translation" else {"max_completion_tokens": wire["max_completion_tokens"]})}
         except GoatResponseRejected:
@@ -720,18 +822,16 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
                 record = budget.current_record()
                 if result["api_called"] and record is not None and record["status"] == "started":
                     record["status"] = "missing_usage_unaccounted_response"
-            raise GoatRuntimeError("GOAT recorded response failed acceptance/accounting; no reissue") from exc
+            raise GoatRuntimeError(f"{label} recorded response failed acceptance/accounting; no reissue") from exc
 
     def original_glossary_review(kwargs, metadata, translation):
-        from production_goat_glossary_review_recovery import (
-            KIND, initial_kind, eligible_envelope, recovery_proof as prove_recovery,
-        )
+        review_recovery = glossary_recovery
         if not stack or stack[-1] != ("glossary_review", metadata["chapter"]):
             raise GoatRuntimeError("original glossary review requires explicit lifecycle context")
         chapter = metadata["chapter"]
         source = module.chapter_map[chapter]["text"]
-        wire = normalize_production_request("glossary_review", kwargs)
-        kind = initial_kind(wire)
+        wire = normalize_request("glossary_review", kwargs)
+        kind = review_recovery.initial_kind(wire)
         context_operations[kind] = "glossary_review"
         try:
             expected = journal_identity(kind, chapter, source, kwargs)
@@ -741,16 +841,14 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
                 expected["auxiliary_domain_binding"] = copy.deepcopy(domain_binding)
             path = paid_request_journal_path(module.PAID_REQUEST_JOURNAL_DIR, kind, chapter)
             if metadata.get("require_recorded_empty"):
-                from production_goat_glossary_review_recovery import prove_initial
-                prove_initial(load_matching_journal(path, expected), wire, expected)
+                review_recovery.prove_initial(load_matching_journal(path, expected), wire, expected)
             initial = journaled(kind, chapter, source, kwargs, original_review=True,
                 outer_binding=domain_binding, replay_only=scope["replay_only"] if scope else False)
             effective = initial
             proof = None
-            if eligible_envelope(initial["response"], wire, original=True):
+            if review_recovery.eligible_envelope(initial["response"], wire, original=True):
                 if budget is None:
                     raise GoatRuntimeError("glossary recovery requires an explicit GoatBudget")
-                from production_goat_glossary_review_recovery import pending_binding
                 from chapter_glossary_review import CHAPTER_REVIEW_RECOVERY_KEY
                 from auxiliary_response_reconciliation import original_review_attempt_marker
                 from pathlib import Path
@@ -765,20 +863,20 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
                     or original_review_attempt_marker(domain.get("original", {}))
                         != {"operation_id": metadata["operation_id"], "attempted": True}
                     or pending_meta.get("state_checkpoint_identity") != module.current_state_checkpoint_identity(chapter, source, translation)):
-                    raise GoatRuntimeError("GOAT original pending/checkpoint proof failed")
-                metadata = {**metadata, "checkpoint_binding": pending_binding(pending_meta)}
+                    raise GoatRuntimeError(f"{label} original pending/checkpoint proof failed")
+                metadata = {**metadata, "checkpoint_binding": review_recovery.pending_binding(pending_meta)}
                 record = load_matching_journal(path, expected)
-                proof = prove_recovery(record, wire, expected, metadata=metadata,
+                proof = review_recovery.recovery_proof(record, wire, expected, metadata=metadata,
                     translation=translation, journal_path=path)
                 review_recovery_authorization[chapter] = copy.deepcopy(proof)
                 try:
-                    effective = journaled(KIND, chapter, source, copy.deepcopy(kwargs), recovery_proof=proof)
+                    effective = journaled(review_recovery.KIND, chapter, source, copy.deepcopy(kwargs), recovery_proof=proof)
                 finally:
                     review_recovery_authorization.pop(chapter, None)
                 envelope = effective["response"]
                 if envelope["finish_reason"] != "stop" or not envelope["content"].strip():
-                    raise GoatRuntimeError("GOAT glossary recovery terminal; no further send")
-                recovery_path = paid_request_journal_path(module.PAID_REQUEST_JOURNAL_DIR, KIND, chapter)
+                    raise GoatRuntimeError(f"{label} glossary recovery terminal; no further send")
+                recovery_path = paid_request_journal_path(module.PAID_REQUEST_JOURNAL_DIR, review_recovery.KIND, chapter)
                 recovered = load_matching_journal(recovery_path, {})
                 proof = {**proof, "initial_domain_attempt_existed": True,
                     "initial_accepted_empty_accounted": True, "recovery_authorized": True,
@@ -801,11 +899,11 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
 
     def auxiliary(**kwargs):
         if not stack:
-            raise GoatRuntimeError("GOAT auxiliary request outside an explicit lifecycle context")
+            raise GoatRuntimeError(f"{label} auxiliary request outside an explicit lifecycle context")
         logical, chapter = stack[-1]
         source = module.chapter_map[chapter]["text"]
-        wire = normalize_production_request(logical, kwargs)
-        digest = build_provider_request_identity(request_body=wire).request_sha256
+        wire = normalize_request(logical, kwargs)
+        digest = request_identity_for_wire(wire).request_sha256
         kind = "context_" + logical + "_" + digest
         # Context subrequests have deterministic independent slots, as in G7C.
         context_operations[kind] = logical
@@ -835,11 +933,11 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
         if stats.get("cost_usd", 0) == 0 and not stats.get("prompt_tokens", 0) and not stats.get("completion_tokens", 0):
             return copy.deepcopy(stats)
         if stats.get("pricing_version") != identity["pricing_version"] or stats.get("pricing_unit") != identity["pricing_unit"]:
-            raise GoatRuntimeError("saved GOAT stats accounting policy drift")
+            raise GoatRuntimeError(f"saved {label} stats accounting policy drift")
         result = copy.deepcopy(stats)
-        # Historical saved GOAT checkpoints already bind this exact rate card.
+        # Historical saved checkpoints already bind this exact rate card.
         # Add provider semantics without inventing an unreported subtotal.
-        result.setdefault("provider", PROVIDER_COMMAND_CODE)
+        result.setdefault("provider", provider)
         result.setdefault("accounting", identity["accounting"])
         result.setdefault("provider_invoice_claimed", False)
         from production_accounting import validate_goat_stats
@@ -853,26 +951,36 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
             continue
         def bind_checkpoint(original):
             def bound(*args, **kwargs):
-                from production_goat_policy import bind_auxiliary_checkpoint
-                return bind_auxiliary_checkpoint(original(*args, **kwargs), copy.deepcopy(identity))
+                binder = (bind_auxiliary_checkpoint if provider == PROVIDER_COMMAND_CODE
+                          else bind_opencode_go_auxiliary_checkpoint)
+                return binder(original(*args, **kwargs), copy.deepcopy(identity))
             return bound
         setattr(module, name, bind_checkpoint(original_identity))
     from production_accounting import combine_goat_stats, validate_progress_accounting
-    validate_progress_accounting(module.progress, expected_provider=PROVIDER_COMMAND_CODE)
+    validate_progress_accounting(module.progress, expected_provider=provider)
     original_combine = module.combine_stats
     module.combine_stats = lambda *items: combine_goat_stats(original_combine, *items)
     import builtins
     def provider_print(*args, **kwargs):
-        labels = {"V4 Pro": "GOAT public rate card (credit-equivalent; provider_invoice_claimed=false)",
-                  "DEEPSEEK NOVEL TRANSLATION": "GOAT NOVEL TRANSLATION",
-                  "API cost": "credit-equivalent (provider_invoice_claimed=false)",
-                  "Adjudication cost": "Adjudication credit-equivalent (provider_invoice_claimed=false)",
-                  "Legacy cumulative project counter": "Cumulative credit-equivalent (provider_invoice_claimed=false)"}
+        if provider == PROVIDER_COMMAND_CODE:
+            labels = {"V4 Pro": "GOAT public rate card (credit-equivalent; provider_invoice_claimed=false)",
+                      "DEEPSEEK NOVEL TRANSLATION": "GOAT NOVEL TRANSLATION",
+                      "API cost": "credit-equivalent (provider_invoice_claimed=false)",
+                      "Adjudication cost": "Adjudication credit-equivalent (provider_invoice_claimed=false)",
+                      "Legacy cumulative project counter": "Cumulative credit-equivalent (provider_invoice_claimed=false)"}
+            legacy_note = "Accounting: frozen public rate card credit-equivalent; provider_invoice_claimed=false."
+        else:
+            labels = {"V4 Pro": "OpenCode Go public rate card (Go plan allowance; provider_invoice_claimed=false)",
+                      "DEEPSEEK NOVEL TRANSLATION": "OPENCODE GO NOVEL TRANSLATION",
+                      "API cost": "Go plan allowance (provider_invoice_claimed=false)",
+                      "Adjudication cost": "Adjudication Go plan allowance (provider_invoice_claimed=false)",
+                      "Legacy cumulative project counter": "Cumulative Go plan allowance (provider_invoice_claimed=false)"}
+            legacy_note = "Accounting: OpenCode Go public rate card allowance; provider_invoice_claimed=false."
         values = []
         for value in args:
             if isinstance(value, str):
                 if value.startswith("Legacy counter note:"):
-                    value = "Accounting: frozen public rate card credit-equivalent; provider_invoice_claimed=false."
+                    value = legacy_note
                 for old, new in labels.items():
                     value = value.replace(old, new)
             values.append(value)
@@ -880,8 +988,8 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
     module.print = provider_print
     module.client = provider_client
     module.api_key = None
-    # GOAT has no direct-DeepSeek peak gate, but its rate card halves off-peak, so a
-    # novel may opt in to waiting for off-peak hours (novel.json off_peak_only).
+    # Bounded providers have no direct-DeepSeek peak gate, but their rate card
+    # doubles in peak hours, so a novel may opt in to waiting for off-peak hours.
     module.AUTO_OFF_PEAK_ONLY = bool(getattr(module.ACTIVE_NOVEL_CONFIG, "off_peak_only", False))
     module._chat_request_identity = journal_identity
     module.journaled_chat_request = journaled
@@ -900,7 +1008,7 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
             finally:
                 state_extraction_scope.pop()
         module.extract_state = bounded_state_controller
-    module.pricing_snapshot = lambda moment=None: pricing_snapshot(identity["wire_model"], moment or clock())
+    module.pricing_snapshot = lambda moment=None: recorded_pricing_snapshot(moment or clock())
     for name, logical in CONTEXT_ENTRYPOINTS.items():
         original = originals[name]
         def wrap(original, logical):
@@ -927,8 +1035,8 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
             raise GoatRuntimeError("audit reconciliation requires exact lifecycle chapter context")
         chapter = stack[-1][1]
         source = module.chapter_map[chapter]["text"]
-        wire = normalize_production_request("periodic_audit", kwargs)
-        kind = "context_periodic_audit_" + build_provider_request_identity(request_body=wire).request_sha256
+        wire = normalize_request("periodic_audit", kwargs)
+        kind = "context_periodic_audit_" + request_identity_for_wire(wire).request_sha256
         context_operations[kind] = "periodic_audit"
         try:
             expected = journal_identity(kind, chapter, source, kwargs)
@@ -967,8 +1075,8 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
         for plan in plans:
             request = builder(*plan["args"])
             binding = bind_audit_request(request, plan["record"], plan["args"][-1])
-            kind = "context_periodic_audit_" + build_provider_request_identity(
-                request_body=normalize_production_request("periodic_audit", request)).request_sha256
+            kind = "context_periodic_audit_" + request_identity_for_wire(
+                normalize_request("periodic_audit", request)).request_sha256
             jobs.append((kind, request, binding))
         print(f"Audit: sending {len(jobs)} chunks together, up to {AUDIT_CHUNKS_IN_FLIGHT} at a time")
 
@@ -987,7 +1095,7 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
                 return False
             try:
                 started = clock().astimezone(timezone.utc).isoformat()
-                bound = budget.request_bound(normalize_production_request("periodic_audit", job[1]), started)
+                bound = budget.request_bound(normalize_request("periodic_audit", job[1]), started)
             except ValueError:
                 return True  # authorize() refuses it with the precise reason
             return (budget.remaining_usd() >= bound["credit_equivalent_upper"]
@@ -1070,12 +1178,11 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
                 if not stack or stack[-1] != ("glossary_review", metadata["chapter"]):
                     raise GoatRuntimeError("chapter review reconciliation lacks exact lifecycle context")
                 chapter = metadata["chapter"]
-                wire = normalize_production_request("glossary_review", kwargs)
+                wire = normalize_request("glossary_review", kwargs)
                 if callback_kind == "original":
-                    from production_goat_glossary_review_recovery import initial_kind
-                    kind = initial_kind(wire)
+                    kind = glossary_recovery.initial_kind(wire)
                 else:
-                    kind = "context_glossary_review_" + build_provider_request_identity(request_body=wire).request_sha256
+                    kind = "context_glossary_review_" + request_identity_for_wire(wire).request_sha256
                 context_operations[kind] = "glossary_review"
                 try:
                     expected = journal_identity(kind, chapter, module.chapter_map[chapter]["text"], kwargs)
@@ -1132,7 +1239,7 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
         nonlocal provider_client
         provider_client = None
 
-    state = {"provider_identity": identity, "translation_requests": translation_requests,
+    state = {"provider_identity": identity, "provider": provider, "translation_requests": translation_requests,
              "budget": budget, "release_transport": release_transport, "clock": clock}
     module._production_goat_runtime = state
     return state

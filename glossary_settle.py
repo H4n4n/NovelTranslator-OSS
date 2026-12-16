@@ -209,7 +209,8 @@ def chapters_from(chapters, from_chapter):
 
 
 def propose(project, client, budget, *, run, profile, min_count=8, parallel=20, reasoning="high",
-            from_chapter=1, sleep=time.sleep, clock=lambda: datetime.now(timezone.utc), log=print):
+            from_chapter=1, sleep=time.sleep, clock=lambda: datetime.now(timezone.utc), log=print,
+            provider="command_code_provider"):
     """Scan, ask DeepSeek, check locally, and write proposals. The glossary is not touched.
 
     With `from_chapter`, only those units are scanned and a proposal must occur in them, so
@@ -236,7 +237,8 @@ def propose(project, client, budget, *, run, profile, min_count=8, parallel=20, 
         log(f"Skipped {len(skipped)} candidate(s) that nearly always start mid-word.")
     chunks = [candidates[start:start + CHUNK] for start in range(0, len(candidates), CHUNK)]
     log(f"{len(candidates)} candidates in {len(chunks)} request(s).")
-    sender = Sender(project, client, budget, journal_dir, reasoning=reasoning, sleep=sleep, clock=clock, log=log)
+    sender = Sender(project, client, budget, journal_dir, reasoning=reasoning, sleep=sleep, clock=clock, log=log,
+                    provider=provider, session_namespace="glossary_settle")
     answers, failed = {}, []
 
     def split(index, chunk, key, cost, why):
@@ -392,6 +394,7 @@ def install(project, *, run, include_traps=False, skip=(), clock=lambda: datetim
 def build_parser():
     parser = argparse.ArgumentParser(description="Settle glossary terms with DeepSeek before translating")
     parser.add_argument("--novel", required=True)
+    parser.add_argument("--provider", choices=("command_code", "opencode_go"), default="command_code")
     parser.add_argument("--repo-root")
     sub = parser.add_subparsers(dest="command", required=True)
     pro = sub.add_parser("propose", help="scan the source and ask DeepSeek; writes proposals only")
@@ -428,8 +431,6 @@ def main(argv=None):
     if args.budget_usd <= 0:
         print("Give the most this run may spend with --budget-usd.")
         return 2
-    from command_code_provider_credentials import command_code_api_key_scope
-    from command_code_provider_transport import create_command_code_client
     from production_goat_runtime import GoatBudget
     from translation_profile import load_translation_profile
     profile = load_translation_profile(project.config.profile, project.repository_root)
@@ -440,11 +441,26 @@ def main(argv=None):
     entries = json.loads(project.glossary_file.read_text(encoding="utf-8")).get("entries", {})
     requests = -(-len(scan(chapters, entries, min_count=args.min_count)) // CHUNK)
     # Each chunk may be sent once more as two halves; --budget-usd bounds the cost.
-    budget = GoatBudget(3 * requests + 2, args.budget_usd)
-    with command_code_api_key_scope() as key:
-        client = create_command_code_client(api_key=key)
-        summary = propose(project, client, budget, run=args.run, profile=profile, min_count=args.min_count,
-                          parallel=args.parallel, reasoning=args.reasoning, from_chapter=args.from_chapter)
+    if args.provider == "opencode_go":
+        from opencode_go_provider import create_opencode_go_client, opencode_go_api_key_scope
+        from production_provider_contract import PROVIDER_OPENCODE_GO
+        with opencode_go_api_key_scope() as key:
+            client = create_opencode_go_client(api_key=key)
+            try:
+                budget = GoatBudget(3 * requests + 2, args.budget_usd, provider=PROVIDER_OPENCODE_GO)
+                summary = propose(project, client, budget, run=args.run, profile=profile, min_count=args.min_count,
+                                  parallel=min(args.parallel, 4), reasoning=args.reasoning,
+                                  from_chapter=args.from_chapter, provider=PROVIDER_OPENCODE_GO)
+            finally:
+                client.close()
+    else:
+        from command_code_provider_credentials import command_code_api_key_scope
+        from command_code_provider_transport import create_command_code_client
+        budget = GoatBudget(3 * requests + 2, args.budget_usd)
+        with command_code_api_key_scope() as key:
+            client = create_command_code_client(api_key=key)
+            summary = propose(project, client, budget, run=args.run, profile=profile, min_count=args.min_count,
+                              parallel=args.parallel, reasoning=args.reasoning, from_chapter=args.from_chapter)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0 if not summary["failed_requests"] else 1
 

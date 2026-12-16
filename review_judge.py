@@ -157,7 +157,7 @@ def write_report(judge_dir, decided, summary):
 
 
 def judge_review(project, client, budget, *, run, parallel=50, reasoning="high", sleep=time.sleep,
-                 clock=lambda: datetime.now(timezone.utc), log=print):
+                 clock=lambda: datetime.now(timezone.utc), log=print, provider="command_code_provider"):
     """Judge every candidate of review run `run`; returns the summary."""
     run_dir = project.root / "output" / "review" / run
     if not (run_dir / "summary.json").is_file():
@@ -178,7 +178,8 @@ def judge_review(project, client, budget, *, run, parallel=50, reasoning="high",
     by_chapter = {}
     for item in items:
         by_chapter.setdefault(item["finding"]["chapter"], []).append(item)
-    sender = Sender(project, client, budget, journal_dir, reasoning=reasoning, sleep=sleep, clock=clock, log=log)
+    sender = Sender(project, client, budget, journal_dir, reasoning=reasoning, sleep=sleep, clock=clock, log=log,
+                    provider=provider, session_namespace="review_judge")
     decided, not_judged = {}, []
 
     def one(chapter):
@@ -270,6 +271,7 @@ def build_parser():
     parser.add_argument("--budget-usd", type=float, required=True, help="the most this run may spend")
     parser.add_argument("--parallel", type=int, default=50)
     parser.add_argument("--reasoning", choices=("low", "high"), default="high")
+    parser.add_argument("--provider", choices=("command_code", "opencode_go"), default="command_code")
     parser.add_argument("--repo-root")
     return parser
 
@@ -281,17 +283,29 @@ def main(argv=None):
     if args.budget_usd <= 0:
         print("Give the most this judging may spend with --budget-usd.")
         return 2
-    from command_code_provider_credentials import command_code_api_key_scope
-    from command_code_provider_transport import create_command_code_client
     from novel_project import load_novel_project
     from production_goat_runtime import GoatBudget
     project = load_novel_project(args.novel, repo_root=args.repo_root)
     chapters = len(list((project.root / "output" / "review" / args.run / "chapters").glob("*.json")))
     # One request per chapter, or three when an all-reasoning answer is split; --budget-usd bounds the cost.
-    budget = GoatBudget(3 * chapters + 2, args.budget_usd)
-    with command_code_api_key_scope() as key:
-        client = create_command_code_client(api_key=key)
-        summary = judge_review(project, client, budget, run=args.run, parallel=args.parallel, reasoning=args.reasoning)
+    if args.provider == "opencode_go":
+        from opencode_go_provider import create_opencode_go_client, opencode_go_api_key_scope
+        from production_provider_contract import PROVIDER_OPENCODE_GO
+        with opencode_go_api_key_scope() as key:
+            client = create_opencode_go_client(api_key=key)
+            try:
+                budget = GoatBudget(3 * chapters + 2, args.budget_usd, provider=PROVIDER_OPENCODE_GO)
+                summary = judge_review(project, client, budget, run=args.run, parallel=min(args.parallel, 4),
+                                       reasoning=args.reasoning, provider=PROVIDER_OPENCODE_GO)
+            finally:
+                client.close()
+    else:
+        from command_code_provider_credentials import command_code_api_key_scope
+        from command_code_provider_transport import create_command_code_client
+        budget = GoatBudget(3 * chapters + 2, args.budget_usd)
+        with command_code_api_key_scope() as key:
+            client = create_command_code_client(api_key=key)
+            summary = judge_review(project, client, budget, run=args.run, parallel=args.parallel, reasoning=args.reasoning)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0 if not summary["not_judged"] else 1
 

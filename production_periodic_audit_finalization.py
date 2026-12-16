@@ -19,7 +19,7 @@ from noveltranslator_core import atomic_write_json, atomic_write_bytes
 from production_accounting import (
     canonical_sha256, validate_goat_stats, validate_progress_accounting,
 )
-from production_provider_contract import PROVIDER_COMMAND_CODE
+from production_provider_contract import PROVIDER_COMMAND_CODE, BOUNDED_PROVIDERS
 from production_failure_classification import ProductionIntegrityError
 import retroactive_transactions as tx
 from retroactive_span_planning import normalized_rules, ownership_policy
@@ -68,23 +68,24 @@ def json_bytes(value):
 
 
 def authoritative_audit_stats(run, combine, *, provider):
-    """Rebuild GOAT identity from paid components, never numeric inference.
+    """Rebuild bounded-provider identity from paid components, never numeric inference.
 
-    The generic direct aggregate remains byte/semantic compatible. GOAT totals
-    must equal it exactly (including floating point accumulation order).
+    The generic direct aggregate remains byte/semantic compatible. Bounded
+    provider totals must equal it exactly (including floating point order).
     """
-    if provider != PROVIDER_COMMAND_CODE:
+    if provider not in BOUNDED_PROVIDERS:
         return run["stats"]
+    label = "GOAT" if provider == PROVIDER_COMMAND_CODE else "OpenCode Go"
     records = run["checkpoint"].get("attempt_records")
-    require(isinstance(records, list) and records, "GOAT audit lacks paid attempt records")
+    require(isinstance(records, list) and records, f"{label} audit lacks paid attempt records")
     ids = [item.get("operation_id") for item in records]
     require(all(isinstance(value, str) and value for value in ids)
             and len(ids) == len(set(ids)), "duplicate/missing audit attempt identity")
     items = []
     for record in records:
         stats = record.get("stats")
-        require(isinstance(stats, dict) and stats.get("provider") == PROVIDER_COMMAND_CODE,
-                "paid audit component must explicitly identify GOAT")
+        require(isinstance(stats, dict) and stats.get("provider") == provider,
+                f"paid audit component must explicitly identify {label}")
         require("accounting_components" not in stats, "paid audit attempt must be one response, not a subtotal")
         validate_goat_stats(stats)
         require(stats["cache_hit_tokens"] + stats["cache_miss_tokens"] == stats["prompt_tokens"],
@@ -296,22 +297,22 @@ def prepare_finalization(module, start, end, audit_result, audit_stats, chunking
     require(not any(row.get("start_chapter") == start and row.get("end_chapter") == end
                     for row in baseline["history"]["audits"]), "audit already present without finalization intent")
     candidate = copy.deepcopy(baseline["progress"])
-    native_goat = (candidate.get("provider") == PROVIDER_COMMAND_CODE
-                   and getattr(module, "_experimental_runtime", None) is None)
+    native_bounded = (candidate.get("provider") in BOUNDED_PROVIDERS
+                      and getattr(module, "_experimental_runtime", None) is None)
     op = operation_id(module, start, end, chunking)
     require(op not in candidate.get("accounted_api_operation_ids", []), "audit accounting exists without final marker")
     zero_send = chunking.get("candidate_count") == 0 and chunking.get("api_request_count", 0) == 0
     if zero_send:
         require(all(audit_stats.get(k, 0) == 0 for k in STAT_TOTAL_FIELDS)
                 and not audit_stats.get("accounting_components") and not audit_result["decisions"], "zero-send audit contains paid usage")
-        # No GOAT call occurred: do not bind a provider or register paid usage.
+        # No bounded-provider call occurred: do not bind a provider or register paid usage.
         # Direct production retains its established zero-operation registry.
-        if not native_goat:
+        if not native_bounded:
             module.add_accounting_totals_once(candidate, op, audit_stats)
         else:
             validate_progress_accounting(candidate)
     else:
-        if native_goat:
+        if native_bounded:
             validate_goat_stats(audit_stats)
         # This established production callback validates the detached progress
         # through the unchanged provider-mixing guard. Isolated historical

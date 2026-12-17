@@ -21,7 +21,7 @@ from production_run_lock import production_run_lock
 from translation_model_config import resolve_translation_model
 from production_translation_request import filter_refused_marker
 from provider_retry_policy import MAX_AMBIGUOUS_RESENDS
-from review_queue import add_item as add_review_item
+from review_queue import add_item as add_review_item, serious_items
 
 MODEL = "v41-flash"
 REQUEST_SET_ASIDE_USD = 1.50  # A request with no output limit, priced for its whole context at peak rates.
@@ -273,8 +273,19 @@ def run_novel(novel_id, *, repo_root=None, budget_usd=None, trial_chapters=None,
     result["reader_epub"] = rebuild_reader_epub(project, take_lock=True).get("status")
     result.update(novel_id=novel_id, last_completed=progress["last_completed"], next_chapter=progress["next_chapter"],
                   final_chapter=project.config.final_chapter, finished_utc=datetime.now(timezone.utc).isoformat())
+    _add_serious_flags(project, result)
     atomic_write_json(project.data_dir / "last_run.json", result)
     return result
+
+
+def _add_serious_flags(project, result):
+    """List chapters whose text may be cut off or wrong, so they are read before anything else."""
+    flags = serious_items(project.data_dir)
+    if flags:
+        result["needs_attention"] = flags
+        print(f"{len(flags)} flag(s) may mean missing or wrong story text; read these chapters first:")
+        for item in flags:
+            print(f"  Chapter {item['chapter']} ({item['kind']}): {item['detail']}")
 
 
 def record_if_complete(project):
@@ -296,6 +307,7 @@ def record_if_complete(project):
                   final_chapter=project.config.final_chapter, finished_utc=datetime.now(timezone.utc).isoformat())
     if "reader_epub" in earlier:
         result["reader_epub"] = earlier["reader_epub"]
+    _add_serious_flags(project, result)
     atomic_write_json(path, result)
     return result
 

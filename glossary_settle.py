@@ -449,7 +449,7 @@ def main(argv=None):
             try:
                 budget = GoatBudget(3 * requests + 2, args.budget_usd, provider=PROVIDER_OPENCODE_GO)
                 summary = propose(project, client, budget, run=args.run, profile=profile, min_count=args.min_count,
-                                  parallel=min(args.parallel, 4), reasoning=args.reasoning,
+                                  parallel=args.parallel, reasoning=args.reasoning,
                                   from_chapter=args.from_chapter, provider=PROVIDER_OPENCODE_GO)
             finally:
                 client.close()

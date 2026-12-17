@@ -415,7 +415,8 @@ class Sender:
             save_json=atomic_write_json, prepare_attempt=prepare, send_once=send, authorize_send=authorize,
             normalize_response=lambda raw, context: {"raw_response": raw_response_record(raw), **context})
         recorded = result["response"]
-        normalized = normalize_opencode_go_response(recorded["raw_response"], request_identity=transport)
+        normalized = normalize_opencode_go_response(_reasoning_only_as_empty(recorded["raw_response"]),
+                                                    request_identity=transport)
         accepted = accept_opencode_go_response(transport, normalized)
         stats = account_opencode_go_usage(
             OPENCODE_GO_DEEPSEEK_V41_FLASH, accepted.usage, recorded["request_started_utc"])

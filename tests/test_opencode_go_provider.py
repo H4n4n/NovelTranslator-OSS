@@ -775,3 +775,18 @@ def test_opencode_go_state_aggregate_stats_validation():
         aggregate[key] = ins[key] * 2
     aggregate["cost_usd"] = aggregate["rate_correct_cost_usd"] = cost * 2
     assert validate_stats_record(aggregate, "synthetic opencode state aggregate") == []
+
+
+def test_opencode_go_sender_reads_an_all_reasoning_null_answer_as_empty(tmp_path):
+    """OpenCode Go returns content None when reasoning spends every token; that is no answer, not an error."""
+    from chapter_review import Sender, reasoning_only
+    from test_chapter_review import project as review_project, OFF_PEAK
+    project = review_project(tmp_path)
+    budget = GoatBudget(10, 5.0, provider=PROVIDER)
+    client = _OpenCodeClient(lambda body: _OpenCodeReply(None, finish="length", completion=4000))
+    sender = Sender(project, client, budget, tmp_path / "journal", reasoning="high", clock=OFF_PEAK,
+                    log=lambda *_: None, provider=PROVIDER, session_namespace="review")
+    answer = sender.ask("chapter_review", 1, [{"role": "user", "content": "check"}], 4000,
+                        source_sha256="a" * 64, english_sha256="b" * 64)
+    assert answer["content"] == "" and answer["finish_reason"] == "length" and reasoning_only(answer)
+    assert budget.api_calls == 1 and budget.actual_cost_usd > 0

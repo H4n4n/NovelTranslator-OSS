@@ -47,6 +47,24 @@ def open_items(data_dir):
             and (item["chapter"], item["kind"]) not in resolved]
 
 
+# Flags that can mean story text is missing or wrong, not just a term or a sound to tidy.
+SERIOUS_KINDS = ("possible_cut_off", "commit_qa")
+
+
+def serious_items(data_dir):
+    """Open flags that can mean lost or wrong story text, one per chapter and kind, by chapter.
+
+    A run lists these when it stops, so they are not buried among routine term and dialogue flags.
+    """
+    seen, found = set(), []
+    for item in open_items(data_dir):
+        key = (item["chapter"], item["kind"])
+        if item["kind"] in SERIOUS_KINDS and key not in seen:
+            seen.add(key)
+            found.append({"chapter": item["chapter"], "kind": item["kind"], "detail": item["detail"]})
+    return sorted(found, key=lambda item: (item["chapter"], item["kind"]))
+
+
 def soften_commit_blockers(qa):
     """Turn repairable reader-visible flaws into flags, so the chapter can commit.
 

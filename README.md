@@ -1530,6 +1530,11 @@ python operator_preflight.py --novel <novel_id> --provider direct_deepseek --mod
 Production runs write best-effort structured JSONL events under `logs/`.
 Logging failures are non-fatal and never stop translation.
 
+A run flags problems it can go past in `data/review_queue.jsonl` and keeps translating. When a
+`translate.py --start` run stops, it also lists the open flags that can mean missing or wrong story
+text (`possible_cut_off`, `commit_qa`), one line per chapter, and saves them as `needs_attention` in
+`data/last_run.json`. Read those chapters before the routine term and dialogue flags.
+
 The safest candidates for a future small configuration file remain the
 off-peak-only toggle and pause/schedule polling intervals. Paid-request retry
 ownership is now safety-critical: the active production client disables SDK

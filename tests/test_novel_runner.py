@@ -308,3 +308,25 @@ def test_crash_after_paid_translation_replays_without_resending(tmp_path, monkey
     assert failed and result["status"] == novel_runner.COMPLETE, result
     assert [n for n, kind in operations if kind == "chapter_translation"] == [1, 2, 3]
 
+
+
+def test_serious_items_list_only_open_cut_off_and_commit_flags(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    review_queue.add_item(data, chapter=7, kind="possible_missing_dialogue", detail="1 fewer line")
+    review_queue.add_item(data, chapter=35, kind="possible_cut_off", detail="The English is 15% of the usual length")
+    review_queue.add_item(data, chapter=12, kind="commit_qa", detail="Translation suspiciously short")
+    review_queue.add_item(data, chapter=12, kind="flag_resolved", detail="commit_qa")
+    assert review_queue.serious_items(data) == [
+        {"chapter": 35, "kind": "possible_cut_off", "detail": "The English is 15% of the usual length"}]
+
+
+def test_a_run_lists_chapters_that_may_have_lost_text(tmp_path, monkeypatch, capsys):
+    project = novel(tmp_path, count=2)
+    fake_runtime(project, monkeypatch, tmp_path)
+    review_queue.add_item(project.data_dir, chapter=2, kind="possible_cut_off", detail="may be cut off")
+    result = novel_runner.run_novel("fixture", repo_root=tmp_path, budget_usd=10)
+    assert result["needs_attention"] == [{"chapter": 2, "kind": "possible_cut_off", "detail": "may be cut off"}]
+    assert json.loads((project.data_dir / "last_run.json").read_text(encoding="utf-8"))["needs_attention"]
+    assert "Chapter 2 (possible_cut_off)" in capsys.readouterr().out
+    assert novel_runner.record_if_complete(project)["needs_attention"][0]["chapter"] == 2

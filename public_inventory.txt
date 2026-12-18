@@ -454,6 +454,7 @@ tests/test_goat_unbounded_auxiliary_policy.py
 tests/test_korean_modern_profile.py
 tests/test_korean_plain_hwa_heading.py
 tests/test_korean_xianxia_profile.py
+tests/test_large_novel_speed.py
 tests/test_legacy_production_import_safety.py
 tests/test_model_candidate_ids.py
 tests/test_multi_novel.py

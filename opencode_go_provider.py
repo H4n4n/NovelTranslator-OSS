@@ -232,8 +232,21 @@ def build_opencode_go_request_identity(*, request_body, base_url=OPENCODE_GO_BAS
     )
 
 
+def reasoning_only_as_empty(raw):
+    """OpenCode Go answers with content None when reasoning spent every completion token
+    (finish_reason "length"). Read that content as "", so the answer is accounted and every
+    caller sees an empty answer it can recover from (translation cap recovery, review retry)
+    instead of a malformed response. The durable raw response is never changed."""
+    choices = raw.get("choices") if isinstance(raw, dict) else None
+    if (isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict)
+            and choices[0].get("finish_reason") == "length"
+            and isinstance(choices[0].get("message"), dict) and choices[0]["message"].get("content") is None):
+        return {**raw, "choices": [{**choices[0], "message": {**choices[0]["message"], "content": ""}}]}
+    return raw
+
+
 def normalize_opencode_go_response(raw_response, *, request_identity):
-    return normalize_provider_response(raw_response, request_identity=request_identity)
+    return normalize_provider_response(reasoning_only_as_empty(raw_response), request_identity=request_identity)
 
 
 def accept_opencode_go_response(request_identity, normalized):

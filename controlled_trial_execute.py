@@ -348,15 +348,55 @@ def _hash_file(path):
     return digest.hexdigest()
 
 
+SNAPSHOT_HASH_CACHE = "snapshot_hashes.json"
+
+
+def _load_snapshot_hash_cache(project):
+    try:
+        value = json.loads((Path(project.root) / SNAPSHOT_HASH_CACHE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _save_snapshot_hash_cache(project, cache):
+    path = Path(project.root) / SNAPSHOT_HASH_CACHE
+    temporary = path.with_name(path.name + ".tmp")
+    try:
+        temporary.write_text(json.dumps(cache, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+        os.replace(temporary, path)
+    except OSError:
+        pass  # Only a speed-up: the next snapshot hashes everything again.
+
+
 def _snapshot_mutable_tree(project):
+    """SHA-256 of every file a run may change, for the run report's changed paths.
+
+    A long novel keeps a gigabyte of journals, reviews and backups here, so each
+    file's hash is remembered with its size and modification time (in a cache file
+    at the project root, outside the snapshotted folders) and read again only when
+    either changes, as git does for its index.
+    """
     roots = (project.data_dir, project.output_root, project.backup_dir, project.logs_dir)
+    cache = _load_snapshot_hash_cache(project)
+    seen = {}
     files = {}
     for root in roots:
         root = Path(root)
         if not root.exists():
             continue
         for item in sorted(p for p in root.rglob("*") if p.is_file()):
-            files[item.relative_to(project.root).as_posix()] = _hash_file(item)
+            relative = item.relative_to(project.root).as_posix()
+            stat = item.stat()
+            known = cache.get(relative)
+            if (isinstance(known, list) and len(known) == 3 and known[0] == stat.st_size
+                    and known[1] == stat.st_mtime_ns and isinstance(known[2], str)):
+                digest = known[2]
+            else:
+                digest = _hash_file(item)
+            files[relative] = digest
+            seen[relative] = [stat.st_size, stat.st_mtime_ns, digest]
+    _save_snapshot_hash_cache(project, seen)
     return files
 
 

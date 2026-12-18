@@ -4,6 +4,7 @@ No provider work or filesystem writes. Offsets are UTF-8 byte offsets; every
 decision is made against the complete glossary inventory, never category alone.
 """
 
+from collections import OrderedDict
 from functools import lru_cache
 import json
 import re
@@ -158,11 +159,55 @@ def rule_eligibility(rule, policy, safe_categories):
     return ""
 
 
-def _target_families(text, rules, policy):
-    folded_text = _folded(text)
-    families = [(key, target, span) for key, item in policy.items()
+_PER_TEXT_CACHE = OrderedDict()
+_PER_TEXT_CACHE_SIZE = 8192
+
+
+def _per_text(kind, text, policy, compute):
+    """Reuse a result that depends only on one chapter text and one ownership policy.
+
+    An audit plans every committed chapter several times against the same policy object
+    (the plan, its impact report and its proof), so the long scans over all glossary
+    keys are done once per chapter. Results are shared and must not be mutated.
+    The cached policy object is kept and compared by identity, so a different policy,
+    even one with the same id after garbage collection, never reuses an old result.
+    """
+    key = (kind, id(policy), text)
+    hit = _PER_TEXT_CACHE.get(key)
+    if hit is not None and hit[0] is policy:
+        _PER_TEXT_CACHE.move_to_end(key)
+        return hit[1]
+    value = compute()
+    _PER_TEXT_CACHE[key] = (policy, value)
+    if len(_PER_TEXT_CACHE) > _PER_TEXT_CACHE_SIZE:
+        _PER_TEXT_CACHE.popitem(last=False)
+    return value
+
+
+def _source_claims(source, policy):
+    return _per_text("source_claims", source, policy, lambda: _claim_longest_non_overlapping_occurrences(
+        source, [(key, item["source_forms"]) for key, item in policy.items()]))
+
+
+def _raw_source_claims(source, policy):
+    return _per_text("raw_source_claims", source, policy, lambda: [
+        claim for key, item in policy.items()
+        for claim in _claim_longest_non_overlapping_occurrences(
+            source, [(key, item["source_forms"])]).get(key, [])])
+
+
+def _policy_target_families(text, policy):
+    def compute():
+        folded_text = _folded(text)
+        return [(key, target, span) for key, item in policy.items()
                 for target in item["targets"] if _folded_phrase(target) in folded_text
                 for span in target_spans(text, target, reserve_case_variants=True)]
+    return _per_text("policy_target_families", text, policy, compute)
+
+
+def _target_families(text, rules, policy):
+    folded_text = _folded(text)
+    families = list(_policy_target_families(text, policy))
     # Include proposed old/new targets in competing families even if the staged
     # glossary has not installed them yet. Never chain historical corrections.
     families += [(rule["chinese"], rule[field], span) for rule in rules
@@ -187,9 +232,7 @@ def plan_chapter(source, before, rules, policy, safe_categories, span_policy=POL
     """
     count_match = span_policy == COUNT_MATCH_POLICY_VERSION
     text = before.decode("utf-8")  # Preserve BOM, CRLF, Markdown and all other bytes.
-    source_claims = _claim_longest_non_overlapping_occurrences(
-        source, [(key, item["source_forms"]) for key, item in policy.items()]
-    )
+    source_claims = _source_claims(source, policy)
     # Most rules stop before these are read, and an audit plans every chapter many times.
     raw_source_claims = families = None
     decisions, edits = [], []
@@ -211,10 +254,7 @@ def plan_chapter(source, before, rules, policy, safe_categories, span_policy=POL
                 reason = "cardinality_requires_manual_review"
         if not reason:
             if raw_source_claims is None:
-                raw_source_claims = [claim for key, item in policy.items()
-                                     for claim in _claim_longest_non_overlapping_occurrences(
-                                         source, [(key, item["source_forms"])]
-                                     ).get(key, [])]
+                raw_source_claims = _raw_source_claims(source, policy)
             if any(other["owner"] != rule["chinese"] and
                    overlaps((anchor["start"], anchor["end"]), (other["start"], other["end"])) and
                    not (anchor["start"] <= other["start"] and other["end"] <= anchor["end"] and

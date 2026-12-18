@@ -1544,6 +1544,12 @@ workflow invariants and should remain guarded against accidental changes.
 
 ## Production provider selection
 
+Command Code requires a `CommandCode-Session-Id` header on every Provider API request from
+2026-12-23 00:00 UTC; a request without one fails with `400 session_id_required` and is not
+charged. Every Command Code client sends one: a run-wide id by default, and a stable id per novel
+and chapter (per review kind for the reviewer and judge) on translation and review requests. The
+header is not part of the request body, so paid-request identities and journal replays are unchanged.
+
 GOAT is the default. The Command Code backend uses
 Command Code Provider with logical `--model v41-flash`, separate provider-bound
 approval and credit-equivalent allowances. Start with the read-only command:

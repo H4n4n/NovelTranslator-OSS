@@ -770,3 +770,22 @@ def test_exact_translation_bridge_rejects_shape_drift(drift):
     if drift == "high": body["reasoning_effort"] = "high"
     if drift == "extra_control": body["temperature"] = 0.1
     with pytest.raises(GoatRuntimeError): normalize_production_request("translation", body)
+
+
+def test_command_code_sends_carry_one_session_id_per_chapter(engine):
+    from command_code_provider_transport import COMMAND_CODE_SESSION_HEADER, command_code_session_id
+    project, module, sends, client, budget, prepared, runtime = engine
+    ids = []
+
+    def with_options(default_headers):
+        ids.append(default_headers[COMMAND_CODE_SESSION_HEADER])
+        return client
+    client.with_options = with_options
+    module.journaled_chat_request("chapter_translation", 1, "甲", kwargs())
+    module.journaled_chat_request("chapter_translation", 2, "乙", kwargs())
+    novel_id = getattr(module.ACTIVE_NOVEL_CONFIG, "id", "ming_novel")
+    assert ids == [command_code_session_id(novel_id, 1), command_code_session_id(novel_id, 2)]
+    assert all("extra_headers" not in body for body in sends)  # the paid request body is unchanged
+    journal = json.loads((project.data_dir / "provider_request_journal/0001.chapter_translation.json")
+                         .read_text(encoding="utf-8"))
+    assert COMMAND_CODE_SESSION_HEADER not in json.dumps(journal)

@@ -651,7 +651,10 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
                     return send_opencode_go_request_once(
                         provider_client, copy.deepcopy(wire),
                         session_id=opencode_go_session_id(novel_id, chapter))
-                return provider_client.chat.completions.create(**copy.deepcopy(wire))
+                from command_code_provider_transport import with_command_code_session
+                novel_id = getattr(module.ACTIVE_NOVEL_CONFIG, "id", "ming_novel")
+                session_client = with_command_code_session(provider_client, novel_id, chapter)
+                return session_client.chat.completions.create(**copy.deepcopy(wire))
             def log_retry(entry):
                 module.log_event("provider_retry", chapter=chapter, operation_kind=kind, **entry)
             try:

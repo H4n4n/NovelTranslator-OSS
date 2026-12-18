@@ -348,21 +348,30 @@ def _hash_file(path):
     return digest.hexdigest()
 
 
-SNAPSHOT_HASH_CACHE = "snapshot_hashes.json"
+def snapshot_hash_cache_path(project):
+    """Where a project's snapshot hash cache lives: the system temp folder, never the novel.
+
+    Plans fingerprint every file under the novel folder, so a cache there would itself look
+    like state drift. Keyed by the novel folder's resolved path; losing it only costs a rehash.
+    """
+    import tempfile
+    key = hashlib.sha256(str(Path(project.root).resolve()).encode("utf-8")).hexdigest()[:32]
+    return Path(tempfile.gettempdir()) / "noveltranslator_snapshot_hashes" / f"{key}.json"
 
 
 def _load_snapshot_hash_cache(project):
     try:
-        value = json.loads((Path(project.root) / SNAPSHOT_HASH_CACHE).read_text(encoding="utf-8"))
+        value = json.loads(snapshot_hash_cache_path(project).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return value if isinstance(value, dict) else {}
 
 
 def _save_snapshot_hash_cache(project, cache):
-    path = Path(project.root) / SNAPSHOT_HASH_CACHE
-    temporary = path.with_name(path.name + ".tmp")
+    path = snapshot_hash_cache_path(project)
+    temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
         temporary.write_text(json.dumps(cache, sort_keys=True, separators=(",", ":")), encoding="utf-8")
         os.replace(temporary, path)
     except OSError:
@@ -373,9 +382,9 @@ def _snapshot_mutable_tree(project):
     """SHA-256 of every file a run may change, for the run report's changed paths.
 
     A long novel keeps a gigabyte of journals, reviews and backups here, so each
-    file's hash is remembered with its size and modification time (in a cache file
-    at the project root, outside the snapshotted folders) and read again only when
-    either changes, as git does for its index.
+    file's hash is remembered with its size and modification time (in a cache file in
+    the system temp folder, outside the novel) and read again only when either
+    changes, as git does for its index.
     """
     roots = (project.data_dir, project.output_root, project.backup_dir, project.logs_dir)
     cache = _load_snapshot_hash_cache(project)

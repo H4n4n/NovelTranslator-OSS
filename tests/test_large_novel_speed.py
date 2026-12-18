@@ -9,7 +9,7 @@ from noveltranslator_core import RETROACTIVE_SAFE_CATEGORIES
 from retroactive_span_planning import normalized_rules, ownership_policy, plan_chapter
 
 
-def _project(tmp_path):
+def _project(tmp_path, monkeypatch=None):
     root = tmp_path / "novel"
     dirs = {name: root / name for name in ("data", "output", "backup", "logs")}
     for path in dirs.values():
@@ -19,6 +19,7 @@ def _project(tmp_path):
 
 
 def test_snapshot_rehashes_only_changed_files_and_matches_a_fresh_hash(tmp_path, monkeypatch):
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "temp"))
     project = _project(tmp_path)
     (project.data_dir / "a.json").write_text("one", encoding="utf-8")
     (project.output_root / "b.md").write_text("two", encoding="utf-8")
@@ -28,7 +29,8 @@ def test_snapshot_rehashes_only_changed_files_and_matches_a_fresh_hash(tmp_path,
 
     first = cte._snapshot_mutable_tree(project)
     assert sorted(hashed) == ["a.json", "b.md"]
-    assert (project.root / cte.SNAPSHOT_HASH_CACHE).is_file()
+    assert cte.snapshot_hash_cache_path(project).is_file()
+    assert not any(project.root.glob("*.json")), "the novel folder itself must not change"
 
     hashed.clear()
     assert cte._snapshot_mutable_tree(project) == first
@@ -44,10 +46,13 @@ def test_snapshot_rehashes_only_changed_files_and_matches_a_fresh_hash(tmp_path,
     assert cte._changed_paths(first, after) == ["output/b.md"]
 
 
-def test_snapshot_ignores_a_damaged_cache(tmp_path):
+def test_snapshot_ignores_a_damaged_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "temp"))
     project = _project(tmp_path)
     (project.logs_dir / "run.jsonl").write_text("x", encoding="utf-8")
-    (project.root / cte.SNAPSHOT_HASH_CACHE).write_text("not json", encoding="utf-8")
+    cache = cte.snapshot_hash_cache_path(project)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text("not json", encoding="utf-8")
     snapshot = cte._snapshot_mutable_tree(project)
     assert snapshot == {"logs/run.jsonl": cte._hash_file(project.logs_dir / "run.jsonl")}
 

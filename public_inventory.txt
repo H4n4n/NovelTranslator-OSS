@@ -391,6 +391,7 @@ tests/test_ci_split.py
 tests/test_cli_text_streams.py
 tests/test_command_code_provider_credentials.py
 tests/test_command_code_provider_transport.py
+tests/test_command_code_session_id.py
 tests/test_commandcode_orchestration_config.py
 tests/test_committed_qa_provenance.py
 tests/test_completed_uncertain_history.py

@@ -54,13 +54,52 @@ class CommandCodeTransportError(RuntimeError):
     """The GOAT transport could not build a safe, verified request."""
 
 
-def create_command_code_client(*, api_key, client_factory=None):
+# Command Code requires a session id on every Provider API request from 2026-12-23 00:00 UTC;
+# a request without one fails with 400 session_id_required. One id per conversation.
+COMMAND_CODE_SESSION_HEADER = "CommandCode-Session-Id"
+
+
+def command_code_session_id(namespace, chapter=None) -> str:
+    """Stable printable-ASCII session id: one per novel conversation (and chapter, when given)."""
+    import hashlib
+    key = f"command-code:{namespace}" + ("" if chapter is None else f":{int(chapter)}")
+    return "nt-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+
+
+def command_code_session_headers(namespace, chapter=None) -> dict:
+    return {COMMAND_CODE_SESSION_HEADER: command_code_session_id(namespace, chapter)}
+
+
+def with_command_code_session(client, namespace, chapter=None):
+    """The client with this conversation's session id; the request body is untouched.
+
+    A real OpenAI client copies itself with the header; a test double without
+    ``with_options`` is returned as it is (it already has the client-wide id or none).
+    """
+    with_options = getattr(client, "with_options", None)
+    if callable(with_options):
+        return with_options(default_headers=command_code_session_headers(namespace, chapter))
+    return client
+
+
+def create_command_code_client(*, api_key, client_factory=None, session_id=None):
     """Construct the GOAT client with an explicitly injected key.
 
     Reuses the reviewed builder: exact base URL, ``max_retries=0``, no env read.
+    Every request carries a ``CommandCode-Session-Id``: this client-wide one,
+    unless a request gives its own per-chapter id. The header is never part of
+    the request body, so paid-request identities and replays are unchanged.
     """
+    import uuid
+    headers = {COMMAND_CODE_SESSION_HEADER: session_id or f"nt-run-{uuid.uuid4().hex}"}
+    if client_factory is None:
+        from openai import OpenAI as client_factory
+    base_factory = client_factory
+
+    def factory(**kwargs):
+        return base_factory(**kwargs, default_headers=headers)
     return create_provider_client(
-        api_key=api_key, base_url=PROVIDER_BASE_URL, client_factory=client_factory
+        api_key=api_key, base_url=PROVIDER_BASE_URL, client_factory=factory
     )
 
 

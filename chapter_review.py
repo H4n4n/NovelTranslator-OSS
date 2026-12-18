@@ -324,7 +324,10 @@ class Sender:
         def send():
             def send_once():
                 self.budget.begin(transport.request_sha256)
-                return self.client.chat.completions.create(**wire)
+                from command_code_provider_transport import with_command_code_session
+                session_client = with_command_code_session(
+                    self.client, f"{self.project.config.id}:{self.session_namespace or 'review'}:{kind}", chapter)
+                return session_client.chat.completions.create(**wire)
 
             def log_retry(entry):
                 self.log(f"Chapter {chapter} {kind}: provider {entry['action']} ({entry.get('status')}); retrying.")

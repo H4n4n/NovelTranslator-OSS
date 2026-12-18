@@ -351,3 +351,20 @@ def test_a_peak_priced_trial_provider_waits_for_off_peak_and_prices_its_calls_th
     assert sleeps and summary["candidates"] == 1 and not summary["not_reviewed"]
     per_call = (900 * trial.input_usd_per_million + 300 * trial.output_usd_per_million) / 1e6
     assert summary["cost_usd"] == pytest.approx(round(per_call * summary["calls"], 6))
+
+
+def test_command_code_requests_carry_a_session_id_per_chapter(tmp_path):
+    from command_code_provider_transport import COMMAND_CODE_SESSION_HEADER
+    client = FakeClient()
+    headers = []
+
+    def with_options(default_headers):
+        def create(**wire):
+            headers.append(default_headers[COMMAND_CODE_SESSION_HEADER])
+            return client.create(**wire)
+        return NS(chat=NS(completions=NS(create=create)))
+    client.with_options = with_options
+    run(tmp_path, client)
+    assert len(headers) == len(client.requests) and len(set(headers)) == len(headers)
+    assert all(value.isascii() and value.isprintable() and len(value) <= 256 for value in headers)
+    assert all("extra_headers" not in wire and "default_headers" not in wire for wire in client.requests)

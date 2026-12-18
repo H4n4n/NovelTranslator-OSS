@@ -316,6 +316,7 @@ tests/test_audit_semantic_kinship.py
 tests/test_audit_settled_entries.py
 tests/test_auxiliary_response_reconciliation.py
 tests/test_batch_mode.py
+tests/test_batch_set_aside_raw_answer.py
 tests/test_benchmark_ambiguous_recovery.py
 tests/test_benchmark_batch.py
 tests/test_benchmark_blind_review.py

@@ -903,6 +903,32 @@ def _translation_text(batch, number):
     return path.read_text(encoding="utf-8") if path.is_file() else None
 
 
+def _recorded_translation_stats(module, batch, number, path, record):
+    """The accounted usage of a recorded batch translation.
+
+    An answer that failed acceptance when it arrived (for example all reasoning with
+    content null) is recorded raw, without stats. Replaying it through the runtime with the
+    batch's own saved request sends nothing: the runtime finds the record, accounts it from
+    the durable usage and stores the stats. If that replay rejects the answer after
+    accounting it, the stats are read back from the record it just enriched.
+    """
+    stats = (record.get("response") or {}).get("stats")
+    if stats is not None:
+        return stats
+    try:
+        journaled = module.journaled_chat_request("chapter_translation", number,
+                                                  module.chapter_map[number]["text"],
+                                                  _translation_kwargs(module, batch, number))
+        stats = (journaled.get("response") or {}).get("stats")
+    except Exception:
+        stats = ((_read(path) or {}).get("response") or {}).get("stats")
+        if stats is None:
+            raise
+    if stats is None:
+        raise RuntimeError(f"Chapter {number}: recorded batch translation has no accountable usage")
+    return stats
+
+
 def _set_aside_translation(module, batch, number, reason):
     """Keep a paid translation's cost counted, then move its record so the chapter can be sent again."""
     path = _translation_slot(module, number)
@@ -910,7 +936,8 @@ def _set_aside_translation(module, batch, number, reason):
     if record is None:
         return
     if record.get("status") == "response_recorded":
-        _account(module, batch, f"batch_superseded_translation:{batch.start}:{number}", record["response"]["stats"])
+        _account(module, batch, f"batch_superseded_translation:{batch.start}:{number}",
+                 _recorded_translation_stats(module, batch, number, path, record))
     destination = Path(module.BACKUP_DIR) / "superseded_translations" / f"batch_{batch.start:04d}" / f"{number:04d}_{int(time.time())}"
     destination.mkdir(parents=True, exist_ok=True)
     path.replace(destination / path.name)

@@ -368,3 +368,14 @@ def test_command_code_requests_carry_a_session_id_per_chapter(tmp_path):
     assert len(headers) == len(client.requests) and len(set(headers)) == len(headers)
     assert all(value.isascii() and value.isprintable() and len(value) <= 256 for value in headers)
     assert all("extra_headers" not in wire and "default_headers" not in wire for wire in client.requests)
+
+
+def test_review_defaults_to_low_reasoning_without_the_checking_request():
+    base = ["--novel", "x", "--chapters", "1-2", "--budget-usd", "1"]
+    args = chapter_review.build_parser().parse_args(base)
+    assert (args.reasoning, args.verify) == ("low", False)
+    assert chapter_review.build_parser().parse_args(base + ["--verify"]).verify is True
+    assert chapter_review.build_parser().parse_args(base + ["--no-verify"]).verify is False
+    assert chapter_review.build_parser().parse_args(base + ["--reasoning", "high"]).reasoning == "high"
+    with pytest.raises(SystemExit):
+        chapter_review.build_parser().parse_args(base + ["--verify", "--no-verify"])

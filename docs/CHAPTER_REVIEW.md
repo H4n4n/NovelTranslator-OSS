@@ -15,12 +15,17 @@ python chapter_review.py --novel <id> --chapters 11-50 --budget-usd 2
 | `--chapters` | required | One chapter or a range; only committed chapters are read |
 | `--budget-usd` | required | The most this run may spend |
 | `--parallel` | 150 | Chapters reviewed at once |
-| `--reasoning` | `high` | `low` is faster and cheaper, `high` catches more |
-| `--no-verify` | off | Skip the second request that checks the findings |
+| `--reasoning` | `low` | `high` costs more and, measured, catches no more |
+| `--verify` | off | Send a second request that checks each chapter's findings (`--no-verify` is the default) |
 | `--run` | the range | Folder name under `output/review/` |
 | `--english-dir` | committed chapters | Review English from this folder instead, such as a [provider trial](PROVIDER_TRIALS.md)'s `output/provider_trials/<run>/chapters` |
 
 It reads only, so it can run while a translation is going.
+
+Why low reasoning and no checking request by default: on 30 chapters of a finished novel, two reviews at
+high reasoning with the checking request agreed on only 55-62% of their approved fixes, and a low-reasoning
+review without it agreed with each of them just as often (59-65%), at about 60% of the cost. Any one review
+finds roughly 60% of the fixable errors, so for more coverage run a second cheap review rather than a dearer one.
 
 ## What it does per chapter
 

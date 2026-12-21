@@ -750,8 +750,14 @@ def build_parser():
     parser.add_argument("--chapters", required=True, help="a chapter or a range such as 11-50")
     parser.add_argument("--budget-usd", type=float, required=True, help="the most this run may spend")
     parser.add_argument("--parallel", type=int, default=150)
-    parser.add_argument("--reasoning", choices=("low", "high"), default="high")
-    parser.add_argument("--no-verify", action="store_true", help="skip the second request that checks findings")
+    # Low reasoning without the checking request: measured in E26 to catch as much as a high-reasoning review with
+    # it (two such reviews agree only about 60% of the time), at about 60% of the cost.
+    parser.add_argument("--reasoning", choices=("low", "high"), default="low")
+    verify = parser.add_mutually_exclusive_group()
+    verify.add_argument("--verify", dest="verify", action="store_true",
+                        help="send a second request that checks each chapter's findings (off by default)")
+    verify.add_argument("--no-verify", dest="verify", action="store_false", help="the default; kept for old commands")
+    parser.set_defaults(verify=False)
     parser.add_argument("--run", help="name of the review folder under output/review (default: the range)")
     parser.add_argument("--provider", default="command_code", help="command_code, opencode_go (bounded "
                         "production provider), or a provider_trial.py provider such as refuseless to test it "
@@ -786,7 +792,7 @@ def main(argv=None):
             try:
                 budget = GoatBudget(budget_calls, args.budget_usd, provider=PROVIDER_OPENCODE_GO)
                 summary = review_novel(project, client, budget, first=first, last=last, run_name=args.run,
-                                       parallel=args.parallel, reasoning=args.reasoning, verify=not args.no_verify,
+                                       parallel=args.parallel, reasoning=args.reasoning, verify=args.verify,
                                        english_dir=english_dir, provider=PROVIDER_OPENCODE_GO)
             finally:
                 client.close()
@@ -810,7 +816,7 @@ def main(argv=None):
                         default_headers=request_headers(trial, trial_session_id(review_dir)))
         args.parallel = min(args.parallel, trial.max_concurrent)
         summary = review_novel(project, client, budget, first=first, last=last, run_name=args.run,
-                               parallel=args.parallel, reasoning=args.reasoning, verify=not args.no_verify,
+                               parallel=args.parallel, reasoning=args.reasoning, verify=args.verify,
                                english_dir=english_dir, trial=trial)
         summary["provider"] = trial.name
     else:
@@ -818,7 +824,7 @@ def main(argv=None):
         with command_code_api_key_scope() as key:
             client = create_command_code_client(api_key=key)
             summary = review_novel(project, client, budget, first=first, last=last, run_name=args.run,
-                                   parallel=args.parallel, reasoning=args.reasoning, verify=not args.no_verify,
+                                   parallel=args.parallel, reasoning=args.reasoning, verify=args.verify,
                                    english_dir=english_dir)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0 if not summary["not_reviewed"] else 1

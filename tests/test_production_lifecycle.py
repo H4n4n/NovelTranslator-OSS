@@ -733,7 +733,10 @@ def test_aut1_unrepairable_reader_flaw_commits_and_is_flagged(aut1_engine, failu
     h.queue.extend([h.response(translation), h.response(json.dumps(
         {"new_terms": [], "continuity_summary": "He returned.", "issues": []}))])
     if failure == "cjk":
-        # Too much for a repair, so one fresh translation comes first.
+        # Too much for a repair, so one fresh translation comes first. The leftover is a
+        # small share of a chapter-length source, so the fresh copy commits with a flag.
+        h.engine.chapter_map[1]["text"] = "青雲宗的弟子回家。" * 10
+        h.engine.save_json(h.engine.CHAPTERS_FILE, h.engine.chapters)
         h.queue.insert(0, h.response(translation))
         assert h.engine.process_chapter(1) is False
     assert h.engine.process_chapter(1) is True
@@ -741,6 +744,17 @@ def test_aut1_unrepairable_reader_flaw_commits_and_is_flagged(aut1_engine, failu
     assert (h.engine.OUTPUT_DIR / "0001.md").read_text(encoding="utf-8") == translation
     kinds = [item["kind"] for item in read_items(h.engine.GLOSSARY_FILE.parent)]
     assert kinds == (["fresh_translation", "commit_qa"] if failure == "cjk" else ["commit_qa"])
+
+
+def test_aut1_largely_untranslated_fresh_translation_is_held(aut1_engine):
+    h = aut1_engine
+    untranslated = "The disciple 未知陌生文字從未出現在來源文字中。"
+    h.queue.extend([h.response(untranslated), h.response(untranslated)])
+    assert h.engine.process_chapter(1) is False  # Set aside for its one fresh translation.
+    assert h.engine.process_chapter(1) is False  # Still mostly source script: held, not committed.
+    assert not h.queue and h.engine.progress["completed"] == []
+    assert not (h.engine.OUTPUT_DIR / "0001.md").exists()
+    assert (h.engine.PENDING_DIR / "0001.md").read_text(encoding="utf-8") == untranslated
 
 
 def test_aut1_heavy_leftovers_get_one_fresh_translation_and_keep_the_cost(aut1_engine):

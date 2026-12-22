@@ -108,6 +108,23 @@ def test_heavy_leftovers_translate_once_more_through_the_runner(tmp_path, monkey
     assert list((project.backup_dir / "superseded_translations").rglob("0002.md"))
 
 
+def test_untranslated_chapter_after_its_retry_is_held_not_committed(tmp_path, monkeypatch):
+    project = novel(tmp_path, count=3)
+    seen = []
+
+    def echoes_source(chapter, kind):
+        if chapter == 2 and kind == "chapter_translation":
+            seen.append(chapter)
+            return response(content="\u5927\u5385" * 200)
+    result = run(project, tmp_path, monkeypatch, echoes_source)
+    assert result["status"] == novel_runner.STOPPED, result
+    assert len(seen) == 2  # The first copy and its one fresh translation; restarts reuse the pending copy.
+    assert json.loads(project.progress_file.read_text(encoding="utf-8"))["last_completed"] == 1
+    assert not (project.chapter_dir / "0002.md").exists()
+    assert "\u5927\u5385" in (project.pending_dir / "0002.md").read_text(encoding="utf-8")
+    assert (2, "fresh_translation") in flagged(project)
+
+
 def test_truncated_translation_is_still_a_hard_stop(tmp_path, monkeypatch):
     project = novel(tmp_path, count=3)
 

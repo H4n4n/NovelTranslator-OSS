@@ -4067,6 +4067,34 @@ def flag_for_review(chapter_number, kind, detail):
     print(f"Flagged Chapter {chapter_number} for review ({kind}) and continuing.")
 
 
+# A chapter whose source script is still this share of its source after its one
+# fresh translation is held back: committing it would put untranslated source
+# into the novel. Smaller leftovers commit with a flag, as before.
+UNTRANSLATED_HOLD_SHARE = 0.2
+
+
+def fresh_translation_tried(chapter_number):
+    return any(item["chapter"] == chapter_number and item["kind"] == "fresh_translation"
+               for item in read_review_items(GLOSSARY_FILE.parent))
+
+
+def soften_commit_blockers_unless_untranslated(chapter_number, source_text, qa):
+    """Leftover source script becomes a flag, unless the chapter is largely untranslated.
+
+    A largely untranslated chapter first gets its one fresh translation (the flag
+    path sets it aside). If that is largely untranslated too, the hard block stands:
+    the run stops with the paid translation kept in pending.
+    """
+    softened = soften_commit_blockers(qa)
+    source_size = sum(not char.isspace() for char in source_text)
+    largely_untranslated = qa.get("remaining_chinese_characters", 0) >= UNTRANSLATED_HOLD_SHARE * source_size
+    if softened is qa or not largely_untranslated:
+        return softened
+    if ACTIVE_NOVEL_CONFIG.residual_cjk_micro_repair.enabled and not fresh_translation_tried(chapter_number):
+        return softened
+    return qa
+
+
 def set_aside_for_fresh_translation(chapter_number, qa, meta, pending_file, pending_meta_file):
     """Too much source text for a repair: translate once more on the next start.
 
@@ -4076,9 +4104,7 @@ def set_aside_for_fresh_translation(chapter_number, qa, meta, pending_file, pend
     limits = ACTIVE_NOVEL_CONFIG.residual_cjk_micro_repair
     if not limits.enabled or qa.get("remaining_chinese_characters", 0) <= limits.max_total_cjk_chars:
         return False
-    data_dir = GLOSSARY_FILE.parent
-    if any(item["chapter"] == chapter_number and item["kind"] == "fresh_translation"
-           for item in read_review_items(data_dir)):
+    if fresh_translation_tried(chapter_number):
         return False
     account_residual_cjk_micro_repair(f"superseded_translation:{chapter_number}", meta.get("translation_stats") or zero_stats())
     flag_for_review(chapter_number, "fresh_translation", f"{qa['remaining_chinese_characters']} source characters left")
@@ -4361,7 +4387,7 @@ def process_single_chapter(chapter_number):
         translation=translation,
         finish_reason=finish_reason,
         meta=meta,
-        qa_checker=lambda *args: soften_commit_blockers(local_qa(*args)),
+        qa_checker=lambda *args: soften_commit_blockers_unless_untranslated(args[0], args[1], local_qa(*args)),
         reset_failed_meta=pending_meta_after_commit_qa_failure,
         persist_meta=lambda value: save_json(pending_meta_file, value),
     ))

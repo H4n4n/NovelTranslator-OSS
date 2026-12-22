@@ -928,6 +928,13 @@ the paid pending text unchanged and stop for manual review. Paid repair usage is
 tracked separately by a stable operation ID, including when a response is
 locally rejected; the full-translation statistics are never counted twice.
 
+Small leftovers that a repair can't fix commit with a `commit_qa` flag. More
+leftover source script than a repair can handle sets the chapter aside for one
+fresh translation. If that fresh translation still leaves a fifth or more of the
+source untranslated, the chapter is not committed: the run stops with the paid
+translation kept in `output/pending/`, because committing it would put
+untranslated source into the novel.
+
 ---
 
 ## 7. Build a Checkpoint EPUB

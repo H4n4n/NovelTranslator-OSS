@@ -41,7 +41,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 from chapter_review import ALLOWANCE_REFUSAL, ReviewStop, Sender, parse_json, reasoning_only
-from glossary_checks import HANGUL, hangul_length, trap_report
+from glossary_checks import HANGUL, describe_rule_conflicts, hangul_length, rule_conflicts, trap_report
 from noveltranslator_core import atomic_write_json, format_technique_name
 from production_paid_request_journal import (PaidRequestJournalError, PaidRequestUncertainError,
                                              release_ambiguous_requests)
@@ -427,6 +427,8 @@ def main(argv=None):
                   "the glossary was not changed.")
             return 1
         print(json.dumps(result, indent=2, ensure_ascii=False))
+        for line in describe_rule_conflicts(rule_conflicts(project)):
+            print(line)
         return 0
     if args.budget_usd <= 0:
         print("Give the most this run may spend with --budget-usd.")

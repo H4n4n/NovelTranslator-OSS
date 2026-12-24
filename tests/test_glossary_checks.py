@@ -70,6 +70,44 @@ def test_consistency_counts_only_chapters_that_use_the_term_and_reports_misses()
     assert summary["entries"] == 3 and summary["fully_consistent"] == 2
 
 
+RULES = """김아리 Kim Ari (female); 리코 Captain Rico; 국정원 the NIS
+Address: 오빠 "oppa" from Ari, in narration 오빠 as a relationship is "brother"; 형님 "hyung" (never "hyung-nim").
+군주 "Sovereign"; 플레이어/유저 "player"; "Quick Draw" (발도), Li Yan (이암), 대전사 "Great Warriors".
+- 天朝: Celestial Dynasty; the court
+A sample line: "그는 오빠 "He"" and 초대 검마 "the First Sword Demon".
+"""
+
+
+def conflicts(**entries):
+    return {r["korean"]: r["rules_english"]
+            for r in gc.rule_conflict_report({k: entry(v) for k, v in entries.items()}, RULES)}
+
+
+def test_entries_that_contradict_the_novels_own_rules_are_reported():
+    assert conflicts(오빠="older brother", 군주님="My Sovereign", 유저="user", 발도="Sword Drawing",
+                     天朝="Heavenly Court") == {
+        "오빠": ["brother", "oppa"], "군주님": ["Sovereign"], "유저": ["player"], "발도": ["Quick Draw"],
+        "天朝": ["Celestial Dynasty"]}
+
+
+def test_a_form_the_rules_forbid_is_reported():
+    assert conflicts(형님="hyung-nim") == {"형님": ["hyung"]}
+
+
+def test_entries_the_rules_give_or_do_not_mention_are_not_reported():
+    assert conflicts(김아리="Kim Ari", 리코="Rico", 국정원="National Intelligence Service", 오빠="oppa",
+                     형님="hyung", 군주="the Sovereign", 플레이어="Player", 이암="Li Yan", 대전사="Great Warrior",
+                     天朝="Celestial Dynasty", 검마="Blade Demon", 마은택="Ma Eun-taek") == {}
+
+
+def test_a_long_list_is_cut_and_nothing_is_said_when_there_is_nothing(tmp_path):
+    rows = gc.rule_conflict_report({"군주": entry("Lord"), "유저": entry("user")}, RULES)
+    lines = gc.describe_rule_conflicts(rows, limit=1)
+    assert len(lines) == 3 and lines[0].startswith("2 glossary entries differ") and "1 more" in lines[-1]
+    assert gc.describe_rule_conflicts([]) == []
+    assert gc.rule_conflicts(SimpleNamespace(root=tmp_path, glossary_file=tmp_path / "glossary.json")) == []
+
+
 def test_the_command_reads_a_project_and_writes_nothing(tmp_path, monkeypatch, capsys):
     root = tmp_path / "novel"
     (root / "output" / "chapters").mkdir(parents=True)
@@ -92,6 +130,10 @@ def test_the_command_reads_a_project_and_writes_nothing(tmp_path, monkeypatch, c
     assert gc.main(["--novel", "synthetic", "--json", "preflight"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert [r["korean"] for r in report["traps"]] == ["인도"]
+    (root / "translation_addendum.txt").write_text('인도 "Bharat"\n', encoding="utf-8")
+    before = snapshot()
+    assert gc.main(["--novel", "synthetic", "--json", "rules"]) == 0
+    assert [r["korean"] for r in json.loads(capsys.readouterr().out)["rule_conflicts"]] == ["인도"]
     assert gc.main(["--novel", "synthetic", "--json", "consistency", "--min-chapters", "1"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["summary"]["entries"] == 1 and report["below_threshold"] == []

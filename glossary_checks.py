@@ -6,6 +6,8 @@ preflight (before translating):
   source English entries whose English contradicts English the source itself gives in parentheses
                  (악마의 눈(Diablo eye) against "Devil's Eye"), and recurring source pairs the
                  glossary lacks.
+rules (any time; also run by glossary_settle install, after each periodic audit and when a run ends):
+                 entries whose English is not one the novel's own translation_addendum.txt gives.
 consistency (after translating):
                  entries whose English is missing from many committed chapters whose source has the
                  term, so either the entry or the prose needs a look.
@@ -216,6 +218,125 @@ def consistency_summary(entries, chapters, translations, *, min_chapters=3, cate
             "fully_consistent": sum(r["match_rate"] == 1 for r in rows)}
 
 
+CJK = re.compile(r"[가-힣\u3400-\u9fff]")
+QUOTED = re.compile(r'"([^"\n]{1,80})"|“([^”\n]{1,80})”')
+# A quoted form after one of these words is one the rules forbid: 형님 "hyung" (never "hyung-nim").
+FORBIDS = re.compile(r"\b(?:never|not|instead of|rather than|avoid)\b[^\"“;.]*$", re.I)
+SENTENCE_END = re.compile(r"(?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bMrs)(?<!\bSt)\.(?=\s|$)")
+# Terms listed together share the English that follows the last one: 플레이어/유저 "player".
+SHARED = re.compile(r"(?:\s*(?:/|,|and\b|or\b|\([^)A-Za-z]*\))\s*[가-힣\u3400-\u9fff ]+)*")
+PLAIN = re.compile(r"\s*(?:\([^)A-Za-z]*\)\s*)?(?:is |are |= ?|→ ?)?([A-Z0-9](?:[A-Za-z0-9'’ -]|(?<=Dr)\.|(?<=Mr)\.)+)")
+
+
+def _plain_forms(text):
+    """The comparable forms of one English rendering: alternatives, without glosses, articles or plurals."""
+    forms = set()
+    for part in [text, *re.split(r"\s*/\s*|\s+or\s+", text)]:
+        part = re.sub(r"[^a-z0-9']+", " ", re.sub(r"\s*\([^)]*\)", "", _fold(part)))
+        part = re.sub(r"^(?:the|an?) ", "", part.strip())
+        if part:
+            forms.add(re.sub(r"(?<=[a-z]{3})(?<!s)s$", "", part))
+            initials = "".join(word[0] for word in part.split() if word not in ("of", "the", "and", "for"))
+            if len(initials) >= 3:
+                forms.add(initials)  # NIS for National Intelligence Service.
+    return forms
+
+
+def _rule_renderings(rules, term, covering):
+    """The English the rules give for a term, English that may confirm an entry, the English they
+    forbid, and one line that shows it."""
+    allowed, confirms, forbidden, where = set(), set(), set(), ""
+    for match in re.finditer(re.escape(term), rules):
+        if covering and _covered(rules, match.start(), covering):
+            continue
+        line = rules[rules.rfind("\n", 0, match.start()) + 1:match.start()]
+        tail = re.match(r"[가-힣\u3400-\u9fff]*", rules[match.end():]).group(0)
+        if CJK.match(line.rstrip(" ")[-1:]) or (tail and tail not in PARTICLES):
+            continue  # Part of a longer word or phrase, whose English is not this term's.
+        if line.count('"') % 2 or line.count("“") > line.count("”"):
+            continue  # Inside a quoted example sentence.
+        before = re.search(r"(?:\"([^\"]{1,80})\"|“([^”]{1,80})”|([A-Za-z][A-Za-z0-9'’ -]*))\s*\($", line)
+        if before and before.group(3):  # Li Yan (이암): where the name starts is unclear, so it only confirms.
+            confirms.add(before.group(3).strip())
+            continue
+        if before and re.search(r"[A-Za-z]", before.group(1) or before.group(2)):  # "Quick Draw" (발도)
+            allowed.add(before.group(1) or before.group(2))
+            where = where or (line[before.start():] + term + ")")
+            continue
+        rest = rules[match.end() + len(tail):].split("\n", 1)[0]
+        listed = re.match(r"\s*:\s*(?=[A-Za-z])", rest) and not line.strip(" -*•\t")
+        rest = rest[len(SHARED.match(rest).group(0)):]
+        stop = min((m.start() for m in (CJK.search(rest), SENTENCE_END.search(rest)) if m), default=len(rest))
+        segment = rest[:stop]
+        found = set()
+        plain = PLAIN.match(segment)
+        if listed:  # "- 天朝: Celestial Dynasty" gives its English up to the end of the line.
+            found.add(segment.split(":", 1)[1].split(";")[0].strip())
+        elif plain:
+            found.add(plain.group(1).strip())
+        for quote in QUOTED.finditer(segment):
+            if stop < len(rest) and re.fullmatch(r"\s*\(", segment[quote.end():]):
+                continue  # "Quick Draw" (발도): the next term's English.
+            english = quote.group(1) or quote.group(2)
+            (forbidden if FORBIDS.search(segment[:quote.start()]) else found).add(english)
+        found = {english for english in found if re.search(r"[A-Za-z]", english)}
+        if found:
+            allowed |= found
+            where = where or (term + tail + segment).strip()[:160]
+    return allowed, confirms, forbidden, where
+
+
+def rule_conflict_report(entries, rules):
+    """Entries whose English is not one the novel's own rules (translation_addendum.txt) give the term.
+
+    Periodic glossary reviews save English of their own choosing, and a later review of the prose
+    then treats it as correct. An entry the rules give as part of a longer form (Rico for
+    "Captain Rico") agrees; one that adds words ("My Sovereign" for "Sovereign") does not. A term
+    with 님 that the rules lack is checked against the term without it.
+    """
+    rows = []
+    for key, entry in entries.items():
+        english = (entry.get("english") or "").strip()
+        if not english or len(key) < 2 or not CJK.search(key):
+            continue
+        allowed, confirms, forbidden, where = _rule_renderings(rules, key, _covering(entries, key))
+        if not allowed and key.endswith("님") and len(key) > 2:
+            allowed, confirms, forbidden, where = _rule_renderings(rules, key[:-1], _covering(entries, key[:-1]))
+        if not allowed:
+            continue
+        mine = _plain_forms(english)
+        given = set().union(*map(_plain_forms, allowed | confirms))
+        banned = (set().union(*map(_plain_forms, forbidden)) if forbidden else set()) - given
+        agrees = any(f" {form} " in f" {rule} " for form in mine for rule in given)
+        if mine & banned or not agrees:
+            rows.append({"korean": key, "english": english, "status": entry.get("status"),
+                         "category": entry.get("category"), "rules_english": sorted(allowed), "rule": where})
+    return sorted(rows, key=lambda r: (r["status"] != "locked", r["korean"]))
+
+
+def rule_conflicts(project):
+    """rule_conflict_report for a novel's saved glossary and rules. Advisory: [] when either is unreadable."""
+    try:
+        rules = (project.root / "translation_addendum.txt").read_text(encoding="utf-8")
+        entries = json.loads(project.glossary_file.read_text(encoding="utf-8")).get("entries", {})
+        return rule_conflict_report(entries, rules)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return []
+
+
+def describe_rule_conflicts(rows, *, limit=20):
+    """The lines a run prints: each saved English beside the English the rules give."""
+    if not rows:
+        return []
+    lines = [f"{len(rows)} glossary entr{'y differs' if len(rows) == 1 else 'ies differ'} from the novel's own "
+             "rules (translation_addendum.txt). Correct the entry, or the rule if the entry is right:"]
+    lines += [f"  {r['korean']} = {r['english']} ({r['status']}); rules: {' / '.join(r['rules_english'][:4])}"
+              for r in rows[:limit]]
+    if len(rows) > limit:
+        lines.append(f"  ... and {len(rows) - limit} more: python glossary_checks.py --novel <novel_id> rules")
+    return lines
+
+
 def _load(project):
     glossary = json.loads(project.glossary_file.read_text(encoding="utf-8"))
     chapters = json.loads(project.chapters_file.read_text(encoding="utf-8"))
@@ -282,6 +403,7 @@ def main(argv=None):
     pre = sub.add_parser("preflight", help="before translating: traps and the source's own English")
     pre.add_argument("--max-syllables", type=int, default=3)
     pre.add_argument("--inside-ratio", type=float, default=0.4)
+    sub.add_parser("rules", help="any time: entries whose English differs from the novel's own rules")
     con = sub.add_parser("consistency", help="after translating: entries the prose does not follow")
     con.add_argument("--threshold", type=float, default=0.8)
     con.add_argument("--min-chapters", type=int, default=3)
@@ -290,7 +412,9 @@ def main(argv=None):
     tit.add_argument("--min-chapters", type=int, default=2, help="list titles used by at least this many chapters")
     args = parser.parse_args(argv)
 
+    from cli_text_streams import configure_cli_text_streams
     from novel_project import select_project
+    configure_cli_text_streams()
     project = select_project(args.novel, args.repo_root)
     entries, chapters = _load(project)
     if args.command == "titles":
@@ -303,6 +427,13 @@ def main(argv=None):
             print(json.dumps({"titles": rows}, ensure_ascii=False, indent=1))
         else:
             _print_titles(rows)
+    elif args.command == "rules":
+        rows = rule_conflicts(project)
+        if args.json:
+            print(json.dumps({"rule_conflicts": rows}, ensure_ascii=False, indent=1))
+        else:
+            print("\n".join(describe_rule_conflicts(rows, limit=len(rows)))
+                  or "No glossary entry differs from the novel's rules.")
     elif args.command == "preflight":
         traps = trap_report(entries, chapters, max_syllables=args.max_syllables, inside_ratio=args.inside_ratio)
         conflicts, missing = source_english_report(entries, chapters)

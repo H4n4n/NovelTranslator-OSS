@@ -147,7 +147,7 @@ def test_second_response_terminal_no_third_send(engine, bad):
         content="" if bad == "empty" else "A man entered.",
         finish="length" if bad == "length" else "unknown" if bad == "unknown" else "stop",
         model="wrong" if bad == "model" else None, usage=bad != "usage",
-        reasoning=11 if bad == "reasoning_invalid" else None)
+        reasoning=-1 if bad == "reasoning_invalid" else None)
     project, module, sends, _ = configure(engine, [saturation(), second])
     for _ in range(2):
         with pytest.raises(GoatRuntimeError): module.translate_chapter(module.chapter_map[1])

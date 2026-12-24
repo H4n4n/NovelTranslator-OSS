@@ -180,7 +180,7 @@ def test_recovery_unusable_answer_skips_review_and_commits(engine, answer):
 
 
 @pytest.mark.parametrize("answer", [response(content=VALID, usage=False), response(content=VALID, model="wrong"),
-    response(content=VALID, reasoning=11)])
+    response(content=VALID, reasoning=-1)])
 def test_recovery_terminal_no_second_no_third_original(engine, answer):
     project, module, sends, budget = incident(engine)
     before = initial_path(project).read_bytes()

@@ -9,7 +9,7 @@ import json
 from dataclasses import replace
 
 from benchmark_longitudinal_provider import build_provider_request_identity, normalize_provider_response
-from benchmark_longitudinal_g7j_reasoning_budget import reasoning_usage_diagnostics
+from production_accounting import accepted_reasoning_diagnostics
 from opencode_go_provider import (
     OPENCODE_GO_NEAR_CEILING_TOLERANCE as NEAR_COMPLETION_CEILING_TOLERANCE,
     OPENCODE_GO_POLICY_REVISION as PRODUCTION_POLICY_REVISION,
@@ -55,9 +55,7 @@ def accepted_envelope(recorded, wire, *, provider_policy=None):
     accepted = accept_opencode_go_response(transport,
         normalize_opencode_go_response(recorded["raw_response"], request_identity=transport))
     stats = account_opencode_go_usage(identity["wire_model"], accepted.usage, recorded["request_started_utc"])
-    stats.update(reasoning_usage_diagnostics(completion_tokens=accepted.usage.completion_tokens,
-        reasoning_tokens=accepted.usage.reasoning_tokens,
-        reasoning_tokens_exposed=accepted.usage.reasoning_tokens_exposed))
+    stats.update(accepted_reasoning_diagnostics(accepted.usage))
     stats.update(provider=PROVIDER_OPENCODE_GO, accounting=identity["accounting"],
         provider_invoice_claimed=False, request_sha256=transport.request_sha256,
         pricing_unit=identity["pricing_unit"])

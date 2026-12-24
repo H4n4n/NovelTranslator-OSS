@@ -280,6 +280,23 @@ def bind_progress_accounting(progress, stats):
         progress.update(metadata)
 
 
+def accepted_reasoning_diagnostics(usage):
+    """Reasoning diagnostics for an accepted answer whose billed totals are already checked.
+
+    A provider sometimes reports more reasoning tokens than completion tokens (540 of 539 on an
+    empty answer). Only the completion total is billed, so the subtotal is dropped as if it was
+    not reported and the answer is still counted; refusing it would leave a known cost unknown.
+    """
+    from benchmark_longitudinal_g7j_reasoning_budget import (
+        REASONING_DIAGNOSTIC_EXCEEDS_COMPLETION_TOTAL, reasoning_diagnostic_classification,
+        reasoning_usage_diagnostics)
+    reported = dict(completion_tokens=usage.completion_tokens, reasoning_tokens=usage.reasoning_tokens,
+                    reasoning_tokens_exposed=usage.reasoning_tokens_exposed)
+    if reasoning_diagnostic_classification(**reported) == REASONING_DIAGNOSTIC_EXCEEDS_COMPLETION_TOTAL:
+        reported.update(reasoning_tokens=None, reasoning_tokens_exposed=False)
+    return reasoning_usage_diagnostics(**reported)
+
+
 def combine_goat_stats(combine_numeric, *items):
     from benchmark_longitudinal_g7j_reasoning_budget import reasoning_usage_diagnostics
     out = combine_numeric(*items)

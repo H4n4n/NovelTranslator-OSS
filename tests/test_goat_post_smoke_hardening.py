@@ -53,7 +53,7 @@ def test_live_nested_reasoning_fixture_replay_cost_and_legacy_enrichment(engine)
     assert len(budget.response_records) == 2 and budget.response_records[-1]["replayed"]
 
 
-@pytest.mark.parametrize("reasoning", [-1, 3618, True])
+@pytest.mark.parametrize("reasoning", [-1, True])
 def test_invalid_reasoning_is_durable_but_never_accepted_or_reissued(engine, reasoning):
     project, module, sends, client, budget, *_ = engine
     def send(**body):
@@ -66,6 +66,21 @@ def test_invalid_reasoning_is_durable_but_never_accepted_or_reissued(engine, rea
     record = json.loads((project.data_dir / "provider_request_journal/0001.chapter_translation.json").read_text(encoding="utf-8"))
     assert record["status"] == "response_recorded" and "stats" not in record["response"]
     assert len(sends) == 1 and budget.actual_cost_usd == 0
+
+
+def test_reasoning_above_the_billed_total_is_dropped_and_the_answer_counted_once(engine):
+    project, module, sends, client, budget, *_ = engine
+    def send(**body):
+        sends.append(body)
+        return response(completion=3617, reasoning=3618)
+    client.chat.completions.create = send
+    first, replay = [module.journaled_chat_request("chapter_translation", 1, "source", kwargs()) for _ in range(2)]
+    stats = first["response"]["stats"]
+    assert stats["completion_tokens"] == 3617 and stats["reasoning_tokens"] is None
+    assert stats["reasoning_tokens_exposed"] is False and "visible_completion_tokens" not in stats
+    assert core.validate_stats_record(stats, "live") == []
+    assert replay["replayed"] and replay["response"]["stats"] == stats
+    assert len(sends) == 1 and budget.actual_cost_usd == stats["cost_usd"] > 0
 
 
 def test_not_exposed_not_guessed_and_aggregate_not_double_counted(engine):

@@ -20,9 +20,7 @@ from types import SimpleNamespace
 from benchmark_longitudinal_g7c_stage1_integration import (
     CONTEXT_ENTRYPOINTS, DIRECT_LEGACY_OPERATION_MAP,
 )
-from benchmark_longitudinal_g7j_reasoning_budget import (
-    reasoning_usage_diagnostics,
-)
+from production_accounting import accepted_reasoning_diagnostics
 from production_goat_policy import (translation_completion_budget, classify_translation_response,
     classify_auxiliary_response, WIRE_POLICY_REVISION, bind_auxiliary_checkpoint)
 from benchmark_longitudinal_g7d_accounting_policy import pricing_snapshot
@@ -115,7 +113,7 @@ BATCH_AUXILIARY_CEILINGS = {"batch_source_prepass": 64_000, "batch_glossary_deci
 
 
 def _empty_content_as_text(raw):
-    """A batch helper cut off while reasoning returns no text at all.
+    """A batch helper or translation that only reasoned can return no text at all.
 
     Acceptance requires text, so the answer would stay uncounted and block the run.
     Read it as empty text instead: it is counted, then rejected as unusable.
@@ -738,14 +736,12 @@ def install_goat_runtime(module, *, provider_client, budget=None, clock=None, ba
         accounted = False
         try:
             raw = recorded["raw_response"]
-            if logical in BATCH_AUXILIARY_CEILINGS:
+            if logical == "translation" or logical in BATCH_AUXILIARY_CEILINGS:
                 raw = _empty_content_as_text(raw)
             normalized = normalize_response(raw, request_identity=transport)
             accepted = accept_response(transport, normalized)
             stats = account_usage(identity["wire_model"], accepted.usage, recorded["request_started_utc"])
-            stats.update(reasoning_usage_diagnostics(completion_tokens=accepted.usage.completion_tokens,
-                reasoning_tokens=accepted.usage.reasoning_tokens,
-                reasoning_tokens_exposed=accepted.usage.reasoning_tokens_exposed))
+            stats.update(accepted_reasoning_diagnostics(accepted.usage))
             stats.update({"provider": provider, "accounting": identity["accounting"], "provider_invoice_claimed": False,
                           "request_sha256": transport.request_sha256, "pricing_unit": identity["pricing_unit"]})
             envelope = {**recorded, "content": accepted.content, "finish_reason": accepted.finish_reason,

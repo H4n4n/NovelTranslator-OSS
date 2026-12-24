@@ -13,7 +13,7 @@ from benchmark_longitudinal_g7j_reasoning_budget import (
 )
 from benchmark_longitudinal_provider import build_provider_request_identity, normalize_provider_response
 from command_code_provider_transport import accept_command_code_response, account_command_code_usage
-from benchmark_longitudinal_g7j_reasoning_budget import reasoning_usage_diagnostics
+from production_accounting import accepted_reasoning_diagnostics
 from production_provider_runtime import historical_goat_provider_identity as provider_identity, goat_provenance
 from production_provider_contract import PROVIDER_COMMAND_CODE, COMMAND_CODE_DEEPSEEK_V41_FLASH
 from production_paid_request_journal import request_identity
@@ -46,9 +46,7 @@ def accepted_envelope(recorded, wire):
     accepted = accept_command_code_response(transport,
         normalize_provider_response(recorded["raw_response"], request_identity=transport))
     stats = account_command_code_usage(identity["wire_model"], accepted.usage, recorded["request_started_utc"])
-    stats.update(reasoning_usage_diagnostics(completion_tokens=accepted.usage.completion_tokens,
-        reasoning_tokens=accepted.usage.reasoning_tokens,
-        reasoning_tokens_exposed=accepted.usage.reasoning_tokens_exposed))
+    stats.update(accepted_reasoning_diagnostics(accepted.usage))
     stats.update(provider=PROVIDER_COMMAND_CODE, accounting=identity["accounting"],
         provider_invoice_claimed=False, request_sha256=transport.request_sha256,
         pricing_unit=identity["pricing_unit"])

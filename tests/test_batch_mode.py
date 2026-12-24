@@ -308,6 +308,7 @@ class FakeProvider:
         self.audit_answers = {}  # source key -> audit decision; every other target is kept
         self.cut_off_once = set()
         self.saturated_once = set()  # cut off at the 50K ceiling with real English, as Journey ch. 305
+        self.overcounted_reasoning = {}  # chapter -> its first answer, reporting 540 reasoning of 539 tokens
         self.before_translation = {}  # chapter -> called before its translation is answered
         self.decision = {"terms": [], "headings": [], "continuity": "Memory after the batch."}
 
@@ -364,6 +365,8 @@ class FakeProvider:
                 if number in self.saturated_once:
                     self.saturated_once.discard(number)
                     return response(content=TRANSLATIONS[number][:60], finish="length", completion=50_000)
+                if number in self.overcounted_reasoning:
+                    return response(content=self.overcounted_reasoning.pop(number), completion=539, reasoning=540)
                 return response(content=TRANSLATIONS[number])
             if "new_terms" in body["messages"][0]["content"]:  # sequential state extraction
                 return response(content=json.dumps({"new_terms": [], "continuity_summary": "Sequential memory.",
@@ -565,6 +568,26 @@ def test_a_translation_cut_off_while_its_neighbours_are_in_flight_fails_only_its
     assert module.progress["completed"] == [1, 2, 3] and provider.count("translation") == 4
     assert batch_runner.manifests(project.data_dir)[0]["chapters"]["2"]["set_aside"] == "batch_translation_failed"
     assert "batch_superseded_translation:1:2" in module.progress["accounted_api_operation_ids"]
+
+
+@pytest.mark.parametrize("content, sends", [("", 4), (None, 4), (TRANSLATIONS[2], 3)])
+def test_an_answer_reporting_more_reasoning_than_completion_tokens_is_counted(batch_engine, content, sends):
+    """World Raid Boss ch. 143: an empty answer reported 540 reasoning of 539 completion tokens. It
+    was never counted, so it blocked the budget and every restart stopped there. The billed total is
+    valid: count it, translate only that chapter again, and keep a usable answer without resending."""
+    project, module, provider, budget = batch_engine
+    provider.overcounted_reasoning = {2: content}
+    run_all(module)
+    assert not budget.blocked and not budget.unaccounted_provider_response and budget.pre_send_refusals == []
+    assert module.progress["completed"] == [1, 2, 3] and provider.count("translation") == sends
+    assert "Li Si became its commander" in (project.chapter_dir / "0002.md").read_text(encoding="utf-8")
+    set_aside = list((project.root / "backup" / "superseded_translations").rglob("0002.chapter_translation.json"))
+    superseded = "batch_superseded_translation:1:2" in module.progress["accounted_api_operation_ids"]
+    assert len(set_aside) == sends - 3 and superseded is (sends == 4)
+    assert module.progress["rate_correct_cost_usd"] == pytest.approx(budget.actual_cost_usd)
+    if set_aside:
+        stats = json.loads(set_aside[0].read_text(encoding="utf-8"))["response"]["stats"]
+        assert stats["completion_tokens"] == 539 and stats["reasoning_tokens"] is None
 
 
 def test_glossary_correction_after_batch_translation_reaches_later_chapters(batch_engine):

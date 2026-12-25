@@ -1,4 +1,5 @@
 """A periodic audit may not change an entry settled before translation; it is held for review."""
+import json
 from pathlib import Path
 
 import pytest
@@ -67,3 +68,22 @@ def test_a_capitalization_only_correction_to_a_technique_is_not_held():
         1, 5, {"decisions": [{"chinese": "黑虎掏心", "action": "correct", "english": "Black Tiger seizes the heart"}]},
         glossary_data=data, targets=[{"chinese": "黑虎掏心"}])
     assert changes["held"] == [] and data["entries"]["黑虎掏心"]["english"] == "Black Tiger Seizes The Heart"
+
+
+def test_after_an_audit_each_entry_that_differs_from_the_rules_is_printed_once_per_run(tmp_path, monkeypatch, capsys):
+    (tmp_path / "data").mkdir()
+    glossary = tmp_path / "data" / "glossary.json"
+    glossary.write_text(json.dumps({"entries": {"오빠": {"english": "older brother", "status": "locked"}}}),
+                        encoding="utf-8")
+    (tmp_path / "translation_addendum.txt").write_text('오빠 "oppa"\n', encoding="utf-8")
+    events = []
+    monkeypatch.setattr(production, "ACTIVE_NOVEL_CONFIG", object())
+    monkeypatch.setattr(production, "GLOSSARY_FILE", glossary)
+    monkeypatch.setattr(production, "RULE_CONFLICTS_SHOWN", set())
+    monkeypatch.setattr(production, "log_event", lambda event, **fields: events.append((event, fields["terms"])))
+    before = glossary.read_bytes()
+    production.warn_rule_conflicts_after_audit()
+    production.warn_rule_conflicts_after_audit()
+    assert capsys.readouterr().out.count("오빠 = older brother (locked); rules: oppa") == 1
+    assert events == [("glossary_rule_conflicts", ["오빠"])]
+    assert glossary.read_bytes() == before

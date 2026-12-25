@@ -5,6 +5,7 @@ import httpx
 import openai
 import pytest
 
+import glossary_checks
 import novel_runner
 import provider_retry_policy
 import review_queue
@@ -330,3 +331,17 @@ def test_a_run_lists_chapters_that_may_have_lost_text(tmp_path, monkeypatch, cap
     assert json.loads((project.data_dir / "last_run.json").read_text(encoding="utf-8"))["needs_attention"]
     assert "Chapter 2 (possible_cut_off)" in capsys.readouterr().out
     assert novel_runner.record_if_complete(project)["needs_attention"][0]["chapter"] == 2
+
+
+def test_a_run_lists_glossary_entries_that_differ_from_the_novels_rules(tmp_path, monkeypatch, capsys):
+    project = novel(tmp_path, count=2)
+    fake_runtime(project, monkeypatch, tmp_path)
+    row = {"korean": "오빠", "english": "older brother", "status": "locked", "category": "title",
+           "rules_english": ["oppa"], "rule": "오빠 \"oppa\""}
+    monkeypatch.setattr(glossary_checks, "rule_conflicts", lambda project: [row])
+    result = novel_runner.run_novel("fixture", repo_root=tmp_path, budget_usd=10)
+    assert result["status"] == novel_runner.COMPLETE
+    assert result["rule_conflicts"] == [{"korean": "오빠", "english": "older brother", "status": "locked",
+                                         "rules_english": ["oppa"]}]
+    assert json.loads((project.data_dir / "last_run.json").read_text(encoding="utf-8"))["rule_conflicts"]
+    assert capsys.readouterr().out.count("오빠 = older brother (locked); rules: oppa") >= 1

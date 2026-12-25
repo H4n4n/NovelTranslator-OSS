@@ -1048,6 +1048,7 @@ nothing, and only report; nothing they find stops a run.
 
 ```powershell
 python glossary_checks.py --novel <novel_id> preflight
+python glossary_checks.py --novel <novel_id> rules
 python glossary_checks.py --novel <novel_id> consistency
 ```
 
@@ -1057,6 +1058,16 @@ mean something else (a key inside a longer glossary key is covered by that entry
 and not counted). It also lists entries whose English contradicts English the
 source itself gives in parentheses, and recurring source pairs the glossary
 lacks. Abbreviations and the source's own misspellings are not reported.
+
+`rules` lists entries whose English is not one the novel's own
+`translation_addendum.txt` gives for that term, such as `오빠 = older brother`
+when the rules say "oppa". The glossary reviews save English of their own
+choosing, and a later prose review would then treat it as correct. The same
+list is printed by `glossary_settle.py install`, after each periodic audit
+(each entry once per run) and when a run ends, where `data/last_run.json` keeps
+it as `rule_conflicts`. It never stops a run or changes an entry. The rules are
+free text, so some listed entries are fine: correct the entry with
+`translate.py --apply-corrections`, or leave it.
 
 Run `consistency` after translating. For every entry used as itself in at least
 three committed chapters (`--min-chapters`), it reports the share of those

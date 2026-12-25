@@ -3394,6 +3394,7 @@ def run_periodic_audit(
         **stats_event_fields(audit_stats),
     )
     rebuild_reader_epub_after_audit()
+    warn_rule_conflicts_after_audit()
 
 
 PROMOTE_AFTER_CHAPTERS = 5
@@ -3480,6 +3481,25 @@ def rebuild_reader_epub_after_audit():
         return
     report = rebuild_reader_epub(NovelProject(ENGINE_ROOT, GLOSSARY_FILE.resolve().parent.parent, ACTIVE_NOVEL_CONFIG))
     log_event("reader_epub", stage=report.get("status"))
+
+
+RULE_CONFLICTS_SHOWN = set()
+
+
+def warn_rule_conflicts_after_audit():
+    """Print entries that differ from the novel's own rules, each once per run. Advisory only."""
+    if ACTIVE_NOVEL_CONFIG is None:
+        return
+    from glossary_checks import describe_rule_conflicts, rule_conflicts
+    from novel_project import NovelProject
+    rows = rule_conflicts(NovelProject(ENGINE_ROOT, GLOSSARY_FILE.resolve().parent.parent, ACTIVE_NOVEL_CONFIG))
+    new = [row for row in rows if (row["korean"], row["english"]) not in RULE_CONFLICTS_SHOWN]
+    RULE_CONFLICTS_SHOWN.update((row["korean"], row["english"]) for row in new)
+    for line in describe_rule_conflicts(new):
+        print(line)
+    if new:
+        log_event("glossary_rule_conflicts", stage="glossary_audit", count=len(new),
+                  terms=[row["korean"] for row in new[:50]])
 
 
 def describe_api_error(exc):

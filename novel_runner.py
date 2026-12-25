@@ -274,6 +274,7 @@ def run_novel(novel_id, *, repo_root=None, budget_usd=None, trial_chapters=None,
     result.update(novel_id=novel_id, last_completed=progress["last_completed"], next_chapter=progress["next_chapter"],
                   final_chapter=project.config.final_chapter, finished_utc=datetime.now(timezone.utc).isoformat())
     _add_serious_flags(project, result)
+    _add_rule_conflicts(project, result)
     atomic_write_json(project.data_dir / "last_run.json", result)
     return result
 
@@ -286,6 +287,16 @@ def _add_serious_flags(project, result):
         print(f"{len(flags)} flag(s) may mean missing or wrong story text; read these chapters first:")
         for item in flags:
             print(f"  Chapter {item['chapter']} ({item['kind']}): {item['detail']}")
+
+
+def _add_rule_conflicts(project, result):
+    """List glossary entries that differ from the novel's own rules, so they are not reused as correct."""
+    from glossary_checks import describe_rule_conflicts, rule_conflicts
+    rows = rule_conflicts(project)
+    if rows:
+        result["rule_conflicts"] = [{k: r[k] for k in ("korean", "english", "status", "rules_english")} for r in rows]
+        for line in describe_rule_conflicts(rows):
+            print(line)
 
 
 def record_if_complete(project):
@@ -308,6 +319,7 @@ def record_if_complete(project):
     if "reader_epub" in earlier:
         result["reader_epub"] = earlier["reader_epub"]
     _add_serious_flags(project, result)
+    _add_rule_conflicts(project, result)
     atomic_write_json(path, result)
     return result
 
